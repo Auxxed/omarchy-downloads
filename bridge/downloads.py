@@ -1,0 +1,1529 @@
+#!/usr/bin/python3 -I
+"""Downloads bridge for the bar widget. Standard library only.
+
+    downloads.py [--dir D] [--old-days N] watch
+        Stays running. Prints one JSON line whenever the folder's listing
+        changes: the newest 200 entries with size, age, origin and a safety
+        verdict each. Reads commands on stdin, one per line:
+            rescan          look again now
+            seen MS         the panel was opened at MS (epoch milliseconds)
+        Exits when stdin closes.
+
+    downloads.py [--dir D] check PATH
+        The full safety verdict for one file or folder inside the download
+        folder, with the matching script lines. Paths outside the folder are
+        refused after symlinks are resolved.
+
+    downloads.py [--dir D] move PATH DEST
+        Move one entry of the download folder into the folder DEST. Never
+        replaces anything already there.
+
+The safety check is static and read-only: it reads at most the first 2 MiB
+and the last 64 KiB of a file, lists archives without unpacking them, and
+never runs, opens or imports anything it looks at. It is a quick look at the
+bytes, not an antivirus.
+"""
+
+import json
+import os
+import re
+import select
+import shutil
+import stat
+import sys
+import tarfile
+import time
+import urllib.parse
+import zipfile
+import zlib
+
+# Nothing may be written into the plugin folder: the shell reloads the
+# plugin whenever it changes.
+sys.dont_write_bytecode = True
+
+ANALYZER = 4            # bump when the rules change: cached verdicts go stale
+HEAD_CAP = 2 << 20      # bytes read from the start of a file
+TAIL_CAP = 64 << 10     # and from its end
+TAR_CAP = 64 << 20      # compressed bytes a tar listing may read
+TAR_MEMBERS = 2000
+ZIP_MEMBERS = 20000
+DIR_WALK = 400          # entries a folder check looks at
+LIST_MAX = 200          # rows sent to the panel
+SCAN_MAX = 5000         # directory entries read per scan
+FINDINGS_MAX = 40       # matched lines in a detail sheet
+LINE_MAX = 160          # characters per matched line
+SETTLE_S = 4            # a file untouched this long is finished
+FULL_EVERY = 30         # seconds between scans when nothing changes
+CACHE_MAX = 600
+
+PARTIAL_RE = re.compile(r"\.(crdownload|part|partial|download|opdownload|!qb|tmp)$", re.I)
+CONTROLS = re.compile("[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
+BIDI = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+MS_RE = re.compile(r"[0-9]{1,15}")
+
+# ------------------------------------------------------------- extensions
+
+EXT = {}
+for _cat, _names in {
+    "image": "png jpg jpeg gif webp bmp svg avif heic heif ico tif tiff jxl",
+    "video": "mp4 mkv mov avi webm m4v mpg mpeg wmv flv 3gp",
+    "audio": "mp3 wav flac ogg oga opus m4a aac wma",
+    "document": "pdf doc docx docm odt rtf xls xlsx xlsm ods csv ppt pptx pptm odp epub",
+    "text": "txt md log json xml yaml yml toml ini conf cfg srt nfo html htm",
+    "archive": "zip tar gz tgz bz2 tbz tbz2 xz txz zst tzst 7z rar",
+    "disk": "iso img",
+    "package": "deb rpm apk flatpakref pkg.tar.zst",
+    "program": "exe msi bat cmd com scr ps1 vbs vbe wsf hta lnk jar appimage run bin elf desktop",
+    "script": "sh bash zsh fish py pl rb js mjs php",
+    "torrent": "torrent",
+}.items():
+    for _n in _names.split():
+        EXT[_n] = _cat
+
+# Names that run when opened. A name that ends in one of these after a
+# document or media extension ("invoice.pdf.sh") is dressed up.
+RUNNABLE_EXT = set("exe msi bat cmd com scr ps1 vbs vbe wsf hta lnk jar appimage run bin desktop sh bash zsh py pl rb".split())
+DRESS_EXT = set(n for n, c in EXT.items() if c in ("image", "video", "audio", "document", "text"))
+
+# What each extension's bytes should look like; only checked when the real
+# type is known.
+EXPECT = {
+    "png": "png", "jpg": "jpeg", "jpeg": "jpeg", "gif": "gif", "webp": "webp", "bmp": "bmp",
+    "tif": "tiff", "tiff": "tiff", "ico": "ico",
+    "mp4": "mp4", "m4v": "mp4", "mov": "mp4", "3gp": "mp4", "m4a": "mp4",
+    "mkv": "mkv", "webm": "mkv", "avi": "avi", "wav": "wav", "flac": "flac", "ogg": "ogg",
+    "oga": "ogg", "opus": "ogg", "mp3": "mp3",
+    "pdf": "pdf", "zip": "zip", "docx": "zip", "xlsx": "zip", "pptx": "zip", "docm": "zip",
+    "xlsm": "zip", "pptm": "zip", "odt": "zip", "ods": "zip", "odp": "zip", "epub": "zip",
+    "jar": "zip", "apk": "zip", "doc": "ole", "xls": "ole", "ppt": "ole", "msi": "ole",
+    "gz": "gzip", "tgz": "gzip", "xz": "xz", "txz": "xz", "bz2": "bzip2", "tbz2": "bzip2",
+    "zst": "zstd", "tzst": "zstd", "7z": "7z", "rar": "rar", "tar": "tar", "iso": "iso",
+    "deb": "deb", "rpm": "rpm", "exe": "pe", "appimage": "appimage", "torrent": "torrent",
+}
+
+KIND_LABEL = {
+    "elf": "Linux program", "appimage": "AppImage", "pe": "Windows program", "macho": "macOS program",
+    "script": "Script", "desktop": "Desktop launcher", "lnk": "Windows shortcut",
+    "zip": "ZIP archive", "tar": "Tar archive", "gzip": "Gzip file", "xz": "XZ file", "bzip2": "Bzip2 file",
+    "zstd": "Zstandard file", "7z": "7-Zip archive", "rar": "RAR archive",
+    "pdf": "PDF", "ole": "Office document", "office": "Office document",
+    "png": "PNG image", "jpeg": "JPEG image", "gif": "GIF image", "webp": "WebP image", "bmp": "BMP image",
+    "tiff": "TIFF image", "ico": "Icon", "svg": "SVG image",
+    "mp4": "Video", "mkv": "Video", "avi": "Video", "wav": "Audio", "flac": "Audio", "ogg": "Audio",
+    "mp3": "Audio", "iso": "Disk image", "deb": "Debian package", "rpm": "RPM package",
+    "torrent": "Torrent file", "html": "Web page", "text": "Text", "jar": "Java program",
+    "apk": "Android app", "sqlite": "SQLite database", "dir": "Folder", "link": "Link", "empty": "Empty file",
+    "unknown": "File",
+}
+
+# The icon group each real type belongs to (Downloads.js picks the glyph).
+KIND_GROUP = {
+    "elf": "program", "appimage": "program", "pe": "program", "macho": "program", "jar": "program",
+    "script": "script", "desktop": "script", "lnk": "program",
+    "zip": "archive", "tar": "archive", "gzip": "archive", "xz": "archive", "bzip2": "archive",
+    "zstd": "archive", "7z": "archive", "rar": "archive",
+    "pdf": "pdf", "ole": "document", "office": "document",
+    "png": "image", "jpeg": "image", "gif": "image", "webp": "image", "bmp": "image", "tiff": "image",
+    "ico": "image", "svg": "image", "mp4": "video", "mkv": "video", "avi": "video",
+    "wav": "audio", "flac": "audio", "ogg": "audio", "mp3": "audio", "iso": "disk",
+    "deb": "package", "rpm": "package", "apk": "package", "torrent": "torrent", "html": "text",
+    "text": "text", "sqlite": "file", "dir": "folder", "link": "file", "empty": "file", "unknown": "file",
+}
+
+ELF_ARCH = {3: "x86", 40: "ARM", 62: "x86-64", 183: "ARM64", 243: "RISC-V", 8: "MIPS", 20: "PowerPC", 21: "PowerPC64"}
+
+# --------------------------------------------------------------- helpers
+
+
+def clean(value, limit):
+    """value as display text: no controls, bidi marks or markup."""
+    if not isinstance(value, str):
+        return ""
+    return CONTROLS.sub("", value).replace("<", "").replace(">", "").strip()[:limit]
+
+
+def line_text(raw):
+    s = CONTROLS.sub(" ", raw.replace("\t", "  ")).strip()
+    return s if len(s) <= LINE_MAX else s[:LINE_MAX - 1] + "…"
+
+
+def human(n):
+    v = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if v < 1000 or unit == "TB":
+            return ("%d %s" % (v, unit)) if unit == "B" or v >= 100 else ("%.1f %s" % (v, unit))
+        v /= 1000
+    return "%d B" % n
+
+
+def ext_of(name):
+    low = name.lower()
+    if low.endswith(".pkg.tar.zst"):
+        return "pkg.tar.zst"
+    if low.endswith((".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst")):
+        return low.rsplit(".", 1)[1]
+    dot = low.rfind(".")
+    return low[dot + 1:] if 0 < dot < len(low) - 1 else ""
+
+
+def is_partial(name):
+    return bool(PARTIAL_RE.search(name))
+
+
+def home():
+    return os.path.expanduser("~")
+
+
+def xdg(var, fallback):
+    value = os.environ.get(var, "")
+    return value if value.startswith("/") else os.path.join(home(), fallback)
+
+
+def xdg_download_dir():
+    """XDG_DOWNLOAD_DIR from ~/.config/user-dirs.dirs, or ~/Downloads."""
+    path = os.path.join(xdg("XDG_CONFIG_HOME", ".config"), "user-dirs.dirs")
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read(65536)
+    except OSError:
+        text = ""
+    m = re.search(r'^\s*XDG_DOWNLOAD_DIR\s*=\s*"([^"\n]*)"', text, re.M)
+    if m:
+        value = m.group(1)
+        if value.startswith("$HOME"):
+            value = home() + value[5:]
+        if value.startswith("/") and value.rstrip("/") != home():
+            return value
+    return os.path.join(home(), "Downloads")
+
+
+def resolve_dir(setting):
+    """The download folder: the setting, or the XDG one. Absolute, existing,
+    symlinks resolved. None when it is not a usable folder."""
+    raw = (setting or "").strip()
+    if raw.startswith("~/") or raw == "~":
+        raw = home() + raw[1:]
+    if raw == "":
+        raw = xdg_download_dir()
+    if not raw.startswith("/") or "\n" in raw or "\0" in raw:
+        return None
+    real = os.path.realpath(raw)
+    return real if os.path.isdir(real) else None
+
+
+def inside(path, folder):
+    """path (already resolved) lies inside folder, and is not folder."""
+    try:
+        return path != folder and os.path.commonpath([path, folder]) == folder
+    except ValueError:
+        return False
+
+
+def display_path(path):
+    h = home()
+    return "~" + path[len(h):] if path == h or path.startswith(h + "/") else path
+
+
+def read_span(path, size):
+    """The head of the file (up to HEAD_CAP) and, for a larger file, its
+    tail. Opened without following a symlink at the last component."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return b"", b""
+        head = os.read(fd, HEAD_CAP)
+        while len(head) < min(size, HEAD_CAP):
+            more = os.read(fd, HEAD_CAP - len(head))
+            if not more:
+                break
+            head += more
+        tail = b""
+        if size > HEAD_CAP:
+            os.lseek(fd, max(HEAD_CAP, size - TAIL_CAP), os.SEEK_SET)
+            tail = os.read(fd, TAIL_CAP)
+        return head, tail
+    finally:
+        os.close(fd)
+
+
+# ---------------------------------------------------------------- origin
+
+
+def url_host(url):
+    if not url:
+        return ""
+    if url.startswith("blob:"):
+        url = url[5:]
+    if url.startswith("data:"):
+        return "data: link"
+    try:
+        host = urllib.parse.urlsplit(url).hostname or ""
+    except ValueError:
+        return ""
+    host = host.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return clean(host, 80)
+
+
+def url_display(url):
+    """The URL for a tooltip, with any user:password@ taken out."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        if parts.username or parts.password:
+            netloc = parts.hostname or ""
+            if parts.port:
+                netloc += ":%d" % parts.port
+            url = urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    except ValueError:
+        pass
+    return clean(url, 300)
+
+
+def xattr(path, name):
+    try:
+        raw = os.getxattr(path, name, follow_symlinks=False)
+    except (OSError, AttributeError):
+        return ""
+    return raw[:4096].decode("utf-8", "replace").strip("\0 \n")
+
+
+def origin_of(path):
+    url = xattr(path, "user.xdg.origin.url")
+    ref = xattr(path, "user.xdg.referrer.url")
+    out = {}
+    if url:
+        out["url"] = url_display(url)
+        out["host"] = url_host(url)
+    if ref:
+        out["referrer"] = url_display(ref)
+        out["referrerHost"] = url_host(ref)
+    return out
+
+
+# --- qBittorrent's own records, read only, so its downloads are known
+
+
+def bdecode(data, limit_depth=8):
+    """A bounded bencode decoder: returns the value, or None."""
+    def item(i, depth):
+        if depth > limit_depth or i >= len(data):
+            raise ValueError
+        c = data[i:i + 1]
+        if c == b"i":
+            j = data.index(b"e", i)
+            return int(data[i + 1:j]), j + 1
+        if c == b"l":
+            out, i = [], i + 1
+            while data[i:i + 1] != b"e":
+                v, i = item(i, depth + 1)
+                out.append(v)
+            return out, i + 1
+        if c == b"d":
+            out, i = {}, i + 1
+            while data[i:i + 1] != b"e":
+                k, i = item(i, depth + 1)
+                v, i = item(i, depth + 1)
+                if isinstance(k, bytes):
+                    out[k] = v
+            return out, i + 1
+        if c.isdigit():
+            j = data.index(b":", i)
+            n = int(data[i:j])
+            if n < 0 or j + 1 + n > len(data):
+                raise ValueError
+            return data[j + 1:j + 1 + n], j + 1 + n
+        raise ValueError
+    try:
+        value, _ = item(0, 0)
+        return value
+    except (ValueError, IndexError, RecursionError):
+        return None
+
+
+def qbt_torrents(folder):
+    """{top-level name: {"title", "complete"}} for qBittorrent torrents saved
+    into folder, from its resume files. Read-only; empty without qBittorrent."""
+    backup = os.path.join(xdg("XDG_DATA_HOME", ".local/share"), "qBittorrent", "BT_backup")
+    out = {}
+    try:
+        names = sorted(n for n in os.listdir(backup) if n.endswith(".fastresume"))[:300]
+    except OSError:
+        return out
+    for n in names:
+        try:
+            with open(os.path.join(backup, n), "rb") as fh:
+                data = fh.read(1 << 20)
+        except OSError:
+            continue
+        d = bdecode(data)
+        if not isinstance(d, dict):
+            continue
+        save = d.get(b"qBt-savePath") or d.get(b"save_path") or b""
+        name = d.get(b"name") or b""
+        if not isinstance(save, bytes) or not isinstance(name, bytes) or not name:
+            continue
+        try:
+            save_path = os.path.realpath(save.decode("utf-8"))
+            top = name.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if save_path != folder or "/" in top:
+            continue
+        title = d.get(b"qBt-name")
+        pieces = d.get(b"pieces")
+        complete = not (isinstance(pieces, bytes) and b"\x00" in pieces)
+        out[top] = {
+            "title": clean(title.decode("utf-8", "replace"), 200) if isinstance(title, bytes) and title else clean(top, 200),
+            "complete": complete,
+        }
+    return out
+
+
+def torrent_mtime():
+    backup = os.path.join(xdg("XDG_DATA_HOME", ".local/share"), "qBittorrent", "BT_backup")
+    try:
+        return os.stat(backup).st_mtime_ns
+    except OSError:
+        return 0
+
+
+# -------------------------------------------------------------- sniffing
+
+
+def sniff(head, name):
+    """The real type from the first bytes."""
+    if not head:
+        return "empty"
+    h = head
+    if h.startswith(b"\x7fELF"):
+        return "appimage" if h[8:10] == b"AI" else "elf"
+    if h.startswith(b"MZ"):
+        return "pe"
+    if h[:4] in (b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe"):
+        return "macho"
+    if h.startswith(b"#!"):
+        return "script"
+    if h.startswith((b"PK\x03\x04", b"PK\x05\x06")):
+        return "zip"
+    if h.startswith(b"\x1f\x8b"):
+        return "gzip"
+    if h.startswith(b"\xfd7zXZ\x00"):
+        return "xz"
+    if h.startswith(b"BZh") and h[3:4].isdigit():
+        return "bzip2"
+    if h.startswith(b"\x28\xb5\x2f\xfd"):
+        return "zstd"
+    if h.startswith(b"7z\xbc\xaf\x27\x1c"):
+        return "7z"
+    if h.startswith(b"Rar!\x1a\x07"):
+        return "rar"
+    if len(h) > 262 and h[257:262] == b"ustar":
+        return "tar"
+    if b"%PDF-" in h[:1024]:
+        return "pdf"
+    if h.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+        return "ole"
+    if h.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if h.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if h.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if h.startswith(b"RIFF") and h[8:12] == b"WEBP":
+        return "webp"
+    if h.startswith(b"RIFF") and h[8:12] == b"WAVE":
+        return "wav"
+    if h.startswith(b"RIFF") and h[8:12] == b"AVI ":
+        return "avi"
+    if h.startswith(b"BM") and len(h) > 14 and h[6:10] == b"\x00\x00\x00\x00":
+        return "bmp"
+    if h.startswith((b"II*\x00", b"MM\x00*")):
+        return "tiff"
+    if h.startswith(b"\x00\x00\x01\x00") and name.lower().endswith(".ico"):
+        return "ico"
+    if h[4:8] == b"ftyp":
+        return "mp4"
+    if h.startswith(b"\x1a\x45\xdf\xa3"):
+        return "mkv"
+    if h.startswith(b"OggS"):
+        return "ogg"
+    if h.startswith(b"fLaC"):
+        return "flac"
+    if h.startswith(b"ID3") or (len(h) > 1 and h[0] == 0xFF and (h[1] & 0xE0) == 0xE0 and name.lower().endswith(".mp3")):
+        return "mp3"
+    if len(h) > 0x8006 and h[0x8001:0x8006] == b"CD001":
+        return "iso"
+    if h.startswith(b"!<arch>\ndebian-binary"):
+        return "deb"
+    if h.startswith(b"\xed\xab\xee\xdb"):
+        return "rpm"
+    if h.startswith(b"L\x00\x00\x00\x01\x14\x02\x00"):
+        return "lnk"
+    if h.startswith(b"SQLite format 3\x00"):
+        return "sqlite"
+    if h.startswith(b"d8:announce") or h.startswith(b"d13:announce-list") or h.startswith(b"d4:info"):
+        return "torrent"
+    sample = h[:8192]
+    if b"\x00" in sample:
+        return "unknown"
+    try:
+        text = sample.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        if exc.start < len(sample) - 4:
+            return "unknown"
+        text = sample[:exc.start].decode("utf-8", "replace")
+    low = text.lstrip("\ufeff \r\n\t").lower()
+    if low.startswith("[desktop entry]") or "\n[desktop entry]" in low[:2048]:
+        return "desktop"
+    if low.startswith("<svg") or ("<svg" in low[:1024] and low.startswith("<?xml")):
+        return "svg"
+    if low.startswith(("<!doctype html", "<html")):
+        return "html"
+    return "text"
+
+
+# ------------------------------------------------------------ the verdict
+
+
+class Report:
+    def __init__(self):
+        self.reasons = []      # {"level", "text", "lines": [{"n", "text"}]}
+        self.kind = "unknown"
+        self.label = ""
+        self.extra = {}
+
+    def add(self, level, text, lines=None, rank=50):
+        for r in self.reasons:
+            if r["text"] == text:
+                if lines:
+                    r["lines"].extend(lines)
+                return
+        self.reasons.append({"level": level, "text": text, "lines": list(lines or []), "rank": rank})
+
+    def verdict(self):
+        levels = [r["level"] for r in self.reasons]
+        if "danger" in levels:
+            return "danger"
+        if "caution" in levels:
+            return "look"
+        return "safe"
+
+    def result(self, detail):
+        order = {"danger": 0, "caution": 1, "info": 2}
+        reasons = sorted(self.reasons, key=lambda r: (order[r["level"]], r["rank"]))
+        verdict = self.verdict()
+        top = next((r["text"] for r in reasons if r["level"] != "info"), "")
+        summary = top if top else (self.label or KIND_LABEL.get(self.kind, "File"))
+        out = {
+            "verdict": verdict,
+            "kind": self.kind,
+            "group": KIND_GROUP.get(self.kind, "file"),
+            "label": self.label or KIND_LABEL.get(self.kind, "File"),
+            "summary": summary,
+            "reasons": [],
+        }
+        budget = FINDINGS_MAX
+        for r in reasons[:12]:
+            entry = {"level": r["level"], "text": r["text"]}
+            if detail:
+                lines = r["lines"][:min(8, budget)]
+                budget -= len(lines)
+                entry["lines"] = lines
+                entry["more"] = max(0, len(r["lines"]) - len(lines))
+            out["reasons"].append(entry)
+        out.update(self.extra)
+        return out
+
+
+# Red flags in scripts: (level, what it means, pattern).
+SCRIPT_RULES = [
+    ("danger", "Downloads code and runs it straight away",
+     r"\b(curl|wget|fetch)\b[^|\n;]*\|\s*(sudo\s+)?(env\s+)?(ba|z|da|k|fi)?sh\b"
+     r"|\b(curl|wget)\b[^|\n;]*\|\s*(sudo\s+)?python[0-9.]*\b"
+     r"|\b(ba|z)?sh\s+(-c\s+)?[\"']?\$?[<(]\(?\s*(curl|wget)\b"
+     r"|\bsource\s+<\(\s*(curl|wget)\b|\beval\s+[\"']?\$\(\s*(curl|wget)\b"),
+    ("danger", "Decodes hidden code and runs it",
+     r"base64\s+(-d|--decode|-D)[^\n]*\|\s*(sudo\s+)?(ba|z)?sh\b"
+     r"|\beval\b[^\n]*base64\s+(-d|--decode)|exec\s*\(\s*(base64\.)?b64decode|exec\s*\(\s*zlib\.decompress"),
+    ("danger", "Opens a remote shell to another computer",
+     r"/dev/(tcp|udp)/|\bn(c|cat)\b[^\n]*\s-[a-z]*e\s|\bbash\s+-i\s*>&|\bsocat\b[^\n]*exec:"
+     r"|mkfifo[^\n]*\bnc\b|pty\.spawn\(\s*[\"']/bin/(ba)?sh"),
+    ("danger", "Deletes your home folder or the whole system",
+     r"\brm\s+(-[a-zA-Z]*\s+)*(--no-preserve-root\s+)?(-[a-zA-Z]*\s+)*[\"']?(/|/\*|~|~/|~/\*|\$HOME|\$\{HOME\}|\$HOME/\*)[\"']?(\s|;|&|$)"),
+    ("danger", "Adds an SSH key, so someone else can log in",
+     r"(>>?|\btee\b(\s+-a)?)\s*[\"']?[^\s\"']*authorized_keys"),
+    ("danger", "Hooks into every program through /etc/ld.so.preload", r"/etc/ld\.so\.preload"),
+    ("danger", "Mines cryptocurrency", r"\bxmrig\b|stratum\+(tcp|ssl)://|\bminerd\b|\bcpuminer\b|cryptonight"),
+    ("danger", "Writes straight onto a disk", r"\bdd\b[^\n]*\bof=/dev/(sd|nvme|vd|hd|mmcblk)|\bmkfs(\.\w+)?\s+/dev/"),
+    ("caution", "Asks for root (sudo)", r"(^|[\s;&|(`])(sudo|pkexec|doas)\s|(^|[\s;&|])su\s+-c\b"),
+    ("caution", "Runs text as code (eval)", r"(^|[\s;&|(`])eval\s"),
+    ("caution", "Makes files runnable", r"\bchmod\s+(-[a-zA-Z]+\s+)*([ugoa]*\+[rwX]*x|[0-7]?[1357][0-7][0-7]\b)"),
+    ("caution", "Downloads more from the internet",
+     r"\b(curl|wget|aria2c)\s|(?i:\binvoke-webrequest\b)|urllib\.request|requests\.get\("),
+    ("caution", "Sets itself to run again later",
+     r"\bcrontab\b|/etc/cron|systemctl\s+(--user\s+)?(enable|daemon-reload)|\.config/systemd/|/etc/systemd/"
+     r"|\.config/autostart|/etc/rc\.local|/etc/profile\.d|/etc/xdg/autostart"),
+    ("caution", "Changes your shell's startup files",
+     r"(>>?|\btee\b(\s+-a)?|sed\s+-i[^\n]*)\s*[\"']?[^\s\"']*\.(bashrc|bash_profile|profile|zshrc|zprofile|zshenv|config/fish/config\.fish)\b"),
+    ("caution", "Preloads a library into programs (LD_PRELOAD)", r"\bLD_PRELOAD\b"),
+    ("caution", "Decodes base64 data", r"\bbase64\s+(-d|--decode|-D)\b|\bb64decode\(|\batob\("),
+    ("caution", "Makes network connections with netcat", r"(^|[\s;&|])(nc|ncat|netcat|socat)\s"),
+    ("caution", "Changes system files under /etc", r"(>>?|\btee\b(\s+-a)?|sed\s+-i[^\n]*|\bcp\b[^\n]*|\bmv\b[^\n]*)\s+[\"']?/etc/"),
+    ("caution", "Turns off a firewall or security setting",
+     r"\bufw\s+disable|\biptables\s+-F|\bsetenforce\s+0|\bsystemctl\s+(stop|disable)\s+(firewalld|apparmor|ufw)"),
+    ("caution", "Covers its tracks (shell history)", r"\bhistory\s+-c\b|unset\s+HISTFILE|HISTFILE=/dev/null"),
+    ("caution", "Talks to a bare IP address", r"\b(https?|ftp)://[0-9]{1,3}(\.[0-9]{1,3}){3}\b"),
+    ("info", "Adds a launcher to the app menu or desktop", r"(\.local/share|XDG_DATA_HOME\}?)/applications\b|(>|\btee\b)[^\n]*\.desktop\b"),
+    ("info", "Marks a launcher as trusted", r"metadata::trusted"),
+    ("info", "Stops other programs", r"\b(pkill|killall)\s"),
+]
+# Rules about commands, matched on the code only: text inside quotes,
+# comments and here-documents is left out, so a message that says "run it
+# with sudo" is not a sudo.
+CODE_ONLY = {"Asks for root (sudo)", "Runs text as code (eval)", "Makes files runnable",
+             "Downloads more from the internet", "Makes network connections with netcat",
+             "Stops other programs", "Covers its tracks (shell history)",
+             "Deletes your home folder or the whole system"}
+# What matters most comes first in the list and the summary.
+RANKS = {"Unpacks programs from inside itself and runs them": 5, "Asks for root (sudo)": 20,
+         "Downloads more from the internet": 25, "Sets itself to run again later": 22,
+         "Runs text as code (eval)": 40, "Makes files runnable": 45}
+SCRIPT_RES = [(lv, text, re.compile(rx), text in CODE_ONLY) for lv, text, rx in SCRIPT_RULES]
+HEREDOC_RE = re.compile(r"(?<![<])<<-?\s*[\"']?([A-Za-z_][A-Za-z0-9_]*)[\"']?")
+
+
+def code_view(lines):
+    """Each shell line with quoted text, comments and here-document bodies
+    blanked out. Quotes may span lines; $(...) inside double quotes is code."""
+    out = []
+    stack = [["code", 0]]
+    heredoc = None
+    for raw in lines:
+        if heredoc is not None:
+            out.append("")
+            if raw.strip() == heredoc:
+                heredoc = None
+            continue
+        buf = []
+        i, n = 0, len(raw)
+        while i < n:
+            c = raw[i]
+            top = stack[-1]
+            if top[0] == "sq":
+                if c == "'":
+                    stack.pop()
+                buf.append(" ")
+                i += 1
+                continue
+            if c == "\\":
+                buf.append("  " if top[0] == "dq" else raw[i:i + 2])
+                i += 2
+                continue
+            if top[0] == "dq":
+                if c == '"':
+                    stack.pop()
+                    buf.append(" ")
+                elif raw.startswith("$(", i):
+                    stack.append(["code", 0])
+                    buf.append("$(")
+                    i += 2
+                    continue
+                else:
+                    buf.append(" ")
+                i += 1
+                continue
+            # code
+            if c == "'":
+                stack.append(["sq", 0])
+                buf.append(" ")
+            elif c == '"':
+                stack.append(["dq", 0])
+                buf.append(" ")
+            elif c == "#" and (i == 0 or raw[i - 1] in " \t;&|(") and len(stack) == 1:
+                break
+            elif raw.startswith("$(", i):
+                stack.append(["code", 0])
+                buf.append("$(")
+                i += 2
+                continue
+            elif c == "(":
+                top[1] += 1
+                buf.append(c)
+            elif c == ")":
+                if top[1] > 0:
+                    top[1] -= 1
+                elif len(stack) > 1:
+                    stack.pop()
+                buf.append(c)
+            else:
+                buf.append(c)
+            i += 1
+        if len(stack) > 64:
+            stack = [["code", 0]]
+        code = "".join(buf)
+        out.append(code)
+        m = HEREDOC_RE.search(code) if len(stack) == 1 else None
+        if m:
+            heredoc = m.group(1)
+    return out
+URL_RE = re.compile(r"\b(?:https?|ftp)://[^\s\"'<>)\]}]+", re.I)
+SHORTENERS = {"bit.ly", "tinyurl.com", "t.co", "goo.gl", "is.gd", "cutt.ly", "rb.gy", "ow.ly", "shorturl.at", "tiny.cc", "v.gd"}
+FLAVOURS = [
+    (b"Makeself", "Makeself installer"),
+    (b"YAD Simple Installer", "YAD Simple Installer"),
+    (b"MojoSetup", "MojoSetup installer"),
+    (b"__ARCHIVE__", "Self-extracting script"),
+    (b"__PAYLOAD__", "Self-extracting script"),
+]
+
+
+def text_region(head):
+    """Where a script's text ends: the line before the first NUL byte."""
+    nul = head.find(b"\x00")
+    if nul < 0:
+        return len(head)
+    return head.rfind(b"\n", 0, nul) + 1
+
+
+def scan_script(rep, head, size, interpreter, as_shell):
+    end = text_region(head)
+    body = head[:end]
+    text = body.decode("utf-8", "replace")
+    lines = text.split("\n")
+    rep.extra["lines"] = len(lines) - (1 if lines and lines[-1] == "" else 0)
+    code = code_view(lines) if as_shell else lines
+    for n, raw in enumerate(lines, 1):
+        stripped = raw.lstrip()
+        if stripped.startswith("#") and n > 1:
+            continue
+        for level, what, rx, code_only in SCRIPT_RES:
+            if rx.search(code[n - 1] if code_only else raw):
+                rep.add(level, what, [{"n": n, "text": line_text(raw)}], RANKS.get(what, 50))
+        if len(raw) > 8000:
+            rep.add("caution", "Very long lines that hide what they do", [{"n": n, "text": line_text(raw)}])
+
+    # The payload after the text: a self-extracting installer.
+    embedded = 0
+    if end < len(head):
+        embedded = size - end
+    elif size > len(head):
+        # Text all the way through the first 2 MiB: anything beyond is unseen.
+        rep.add("info", "Only the first %s were read" % human(HEAD_CAP))
+    if embedded > 64 << 10:
+        flavour = next((label for marker, label in FLAVOURS if marker in body), "Self-extracting installer")
+        rep.label = flavour
+        first = sniff(head[end:end + 64], "")
+        inner = {"elf": "a Linux program", "gzip": "gzip data", "xz": "xz data", "zstd": "zstd data",
+                 "bzip2": "bzip2 data", "tar": "a tar archive", "zip": "a zip archive"}.get(first, "")
+        rep.add("caution", "%s packed inside, starting with %s; this check can't see into it"
+                % (human(embedded), inner or "unknown data"), rank=10)
+        rep.extra["embedded"] = embedded
+        runnable = [r for r in rep.reasons if r["text"] == "Makes files runnable"]
+        if runnable:
+            rep.add("caution", "Unpacks programs from inside itself and runs them", runnable[0]["lines"][:3], rank=5)
+    hosts = []
+    for m in URL_RE.finditer(text):
+        host = url_host(m.group(0))
+        if host and host not in hosts:
+            hosts.append(host)
+    if hosts:
+        named = [h + (" (short link)" if h in SHORTENERS else "") for h in hosts[:6]]
+        rep.add("info", "Mentions %s: %s%s" % ("1 web address" if len(hosts) == 1 else "%d web addresses" % len(hosts),
+                                               ", ".join(named), ", …" if len(hosts) > 6 else ""))
+    if interpreter:
+        rep.extra["interpreter"] = interpreter
+
+
+def interpreter_of(head):
+    first = head.split(b"\n", 1)[0][2:].decode("utf-8", "replace").strip()
+    parts = first.split()
+    if not parts:
+        return ""
+    prog = parts[0].rsplit("/", 1)[-1]
+    if prog == "env":
+        rest = [p for p in parts[1:] if not p.startswith("-")]
+        prog = rest[0].rsplit("/", 1)[-1] if rest else "env"
+    return clean(prog, 24)
+
+
+def elf_info(head):
+    if len(head) < 20:
+        return ""
+    bits = {1: "32-bit", 2: "64-bit"}.get(head[4], "")
+    little = head[5] == 1
+    machine = int.from_bytes(head[18:20], "little" if little else "big")
+    return ELF_ARCH.get(machine, bits or "unknown arch")
+
+
+def pe_flavour(head):
+    for marker, label in ((b"Nullsoft", "NSIS installer"), (b"Inno Setup", "Inno Setup installer"),
+                          (b"InstallShield", "InstallShield installer"), (b"WixBundle", "WiX installer")):
+        if marker in head:
+            return label
+    return ""
+
+
+# --- archives
+
+
+def entry_flags(rep, names, exec_names, links, total, encrypted, what):
+    bad = [n for n in names if n.startswith("/") or n.startswith("\\") or re.search(r"(^|[/\\])\.\.([/\\]|$)", n)
+           or re.match(r"^[A-Za-z]:[/\\]", n)]
+    if bad:
+        rep.add("danger", "Would write outside the folder it's unpacked into",
+                [{"n": 0, "text": line_text(n)} for n in bad[:8]])
+    dressed = [n for n in names if dressed_up(n.rsplit("/", 1)[-1])]
+    if dressed:
+        rep.add("danger", "Hides a program behind a document name inside",
+                [{"n": 0, "text": line_text(n)} for n in dressed[:8]])
+    escaping = [(n, t) for n, t in links if t.startswith("/") or re.search(r"(^|/)\.\.(/|$)", t)]
+    if escaping:
+        rep.add("danger", "Has links that point outside the archive",
+                [{"n": 0, "text": line_text(n + " -> " + t)} for n, t in escaping[:8]])
+    if exec_names:
+        rep.add("caution", "%d program%s inside: %s" % (len(exec_names), "" if len(exec_names) == 1 else "s",
+                                                     ", ".join(n.rsplit("/", 1)[-1] for n in exec_names[:3])
+                                                     + (", …" if len(exec_names) > 3 else "")),
+                [{"n": 0, "text": line_text(n)} for n in exec_names[:8]])
+    if encrypted:
+        rep.add("caution", "Password-protected, so its contents can't be checked")
+    rep.extra["entries"] = len(names)
+    tops = []
+    for n in names:
+        top = n.lstrip("./").split("/", 1)[0]
+        if top and top not in tops:
+            tops.append(top)
+    rep.extra["top"] = [clean(t, 120) for t in tops[:8]]
+    rep.label = "%s · %d %s" % (what, len(names), "entry" if len(names) == 1 else "entries")
+    if total:
+        rep.extra["unpacked"] = total
+
+
+def runnable_name(name):
+    e = ext_of(name)
+    return e in RUNNABLE_EXT
+
+
+def dressed_up(name):
+    """invoice.pdf.sh, photo.jpg.exe: a runnable extension after a document one."""
+    parts = name.lower().split(".")
+    return len(parts) >= 3 and parts[-1] in RUNNABLE_EXT and parts[-2].strip() in DRESS_EXT
+
+
+def check_zip(rep, path, size):
+    try:
+        with zipfile.ZipFile(path) as zf:
+            infos = zf.infolist()[:ZIP_MEMBERS]
+            names = [i.filename for i in infos]
+            exec_names, links, total, encrypted = [], [], 0, False
+            for i in infos:
+                total += i.file_size
+                mode = (i.external_attr >> 16) & 0xFFFF
+                if i.flag_bits & 1:
+                    encrypted = True
+                if stat.S_ISLNK(mode) and i.file_size < 1024:
+                    try:
+                        links.append((i.filename, zf.read(i).decode("utf-8", "replace")))
+                    except (RuntimeError, zipfile.BadZipFile, NotImplementedError, OSError, zlib.error):
+                        pass
+                elif not i.is_dir() and (runnable_name(i.filename) or (i.create_system == 3 and mode & 0o111)):
+                    exec_names.append(i.filename)
+            lower = [n.lower() for n in names]
+            macro = any(n.endswith("vbaproject.bin") for n in lower)
+            office = any(n.startswith(("word/", "xl/", "ppt/")) for n in lower) or "[content_types].xml" in lower
+            if office:
+                rep.kind = "office"
+                rep.label = "Office document"
+                if macro:
+                    rep.add("caution", "Has macros, which can run code when enabled",
+                            [{"n": 0, "text": n} for n in names if n.lower().endswith("vbaproject.bin")][:4])
+                external = remote_template(zf, lower, names)
+                if external:
+                    rep.add("caution", "Loads a template from the internet when opened",
+                            [{"n": 0, "text": line_text(external)}])
+                return
+            if "meta-inf/manifest.mf" in lower:
+                rep.kind = "jar"
+            if "androidmanifest.xml" in lower:
+                rep.kind = "apk"
+            entry_flags(rep, names, exec_names, links, total, encrypted, "ZIP archive")
+            if rep.kind == "jar":
+                rep.label = "Java program"
+                rep.add("caution", "Java program: runs as you when opened with Java")
+            if size and total > 20 * size and total > (2 << 30):
+                rep.add("caution", "Unpacks to %s from %s" % (human(total), human(size)))
+    except (zipfile.BadZipFile, OSError, ValueError, EOFError, NotImplementedError):
+        rep.add("info", "The archive could not be read")
+
+
+def remote_template(zf, lower, names):
+    for idx, n in enumerate(lower):
+        if n.endswith("settings.xml.rels"):
+            try:
+                with zf.open(names[idx]) as fh:
+                    data = fh.read(65536).decode("utf-8", "replace")
+            except (RuntimeError, zipfile.BadZipFile, OSError, zlib.error, NotImplementedError):
+                return ""
+            m = re.search(r'Target="(https?://[^"]+)"[^>]*TargetMode="External"', data)
+            return m.group(1) if m else ""
+    return ""
+
+
+class Capped:
+    """A read-only file view that stops after cap bytes."""
+
+    def __init__(self, fh, cap):
+        self.fh, self.left, self.hit = fh, cap, False
+
+    def read(self, n=-1):
+        if self.left <= 0:
+            self.hit = True
+            return b""
+        n = self.left if n is None or n < 0 else min(n, self.left)
+        data = self.fh.read(n)
+        self.left -= len(data)
+        return data
+
+
+def check_tar(rep, path, kind):
+    names, exec_names, links, total, cut = [], [], [], 0, False
+    try:
+        with open(path, "rb") as fh:
+            capped = Capped(fh, TAR_CAP)
+            with tarfile.open(fileobj=capped, mode="r|*") as tf:
+                for m in tf:
+                    names.append(m.name)
+                    total += m.size
+                    if m.issym() or m.islnk():
+                        links.append((m.name, m.linkname))
+                    elif m.isfile() and (m.mode & 0o111 or runnable_name(m.name)):
+                        exec_names.append(m.name)
+                    elif m.ischr() or m.isblk():
+                        rep.add("caution", "Contains device files")
+                    if len(names) >= TAR_MEMBERS:
+                        cut = True
+                        break
+            cut = cut or capped.hit
+    except (tarfile.TarError, OSError, EOFError, ValueError, zlib.error) as exc:
+        if not names:
+            if kind == "tar":
+                rep.add("info", "The archive could not be read")
+            else:
+                rep.label = KIND_LABEL.get(kind, "Compressed file")
+            return False
+        cut = True
+        del exc
+    entry_flags(rep, names, exec_names, links, total, False, "Tar archive")
+    if cut:
+        rep.add("info", "Only the first %d entries were checked" % len(names))
+    rep.kind = "tar"
+    return True
+
+
+# --- documents
+
+PDF_FLAGS = [
+    (rb"/JavaScript|/JS\b", "caution", "Has JavaScript that runs when opened"),
+    (rb"/Launch\b", "caution", "Can ask to launch a program"),
+    (rb"/EmbeddedFile", "info", "Has files attached inside"),
+    (rb"/OpenAction|/AA\b", "info", "Does something as soon as it opens"),
+    (rb"/SubmitForm|/URI\s*\(", "info", "Has links or forms that reach the internet"),
+]
+
+
+def check_pdf(rep, head, tail):
+    blobs = [head, tail]
+    # Names can hide in compressed object streams: inflate a few.
+    budget = 16 << 20
+    for m in re.finditer(rb"stream\r?\n", head):
+        if budget <= 0 or len(blobs) > 200:
+            break
+        start = m.end()
+        try:
+            d = zlib.decompressobj()
+            out = d.decompress(head[start:start + (1 << 20)], 1 << 20)
+        except zlib.error:
+            continue
+        budget -= len(out)
+        if out:
+            blobs.append(out)
+    for rx, level, text in PDF_FLAGS:
+        if any(re.search(rx, b) for b in blobs):
+            rep.add(level, text)
+
+
+def check_ole(rep, head, ext):
+    vba = "_VBA_PROJECT".encode("utf-16-le")
+    macros = "Macros".encode("utf-16-le")
+    if vba in head or macros in head or b"VBA" in head and "vbaproject".encode("utf-16-le") in head.lower():
+        rep.add("caution", "Has macros, which can run code when enabled")
+    if ext == "msi":
+        rep.label = "Windows installer (MSI)"
+        rep.add("caution", "Windows installer: runs only through Wine or Proton")
+
+
+# --- folders
+
+
+def check_dir(rep, path):
+    count, programs, outside, seen = 0, [], [], 0
+    for root, dirs, files in os.walk(path):
+        depth = root[len(path):].count("/")
+        if depth >= 3:
+            dirs[:] = []
+        dirs.sort()
+        for f in sorted(files):
+            seen += 1
+            if seen > DIR_WALK:
+                break
+            count += 1
+            full = os.path.join(root, f)
+            rel = full[len(path) + 1:]
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                target = os.path.realpath(full)
+                if not inside(target, path):
+                    outside.append(rel)
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            magic = b""
+            if st.st_mode & 0o111 or runnable_name(f):
+                programs.append(rel)
+                continue
+            try:
+                with open(full, "rb") as fh:
+                    magic = fh.read(4)
+            except OSError:
+                pass
+            if magic in (b"\x7fELF",) or magic[:2] == b"MZ" and ext_of(f) in ("dll", "exe", ""):
+                programs.append(rel)
+        if seen > DIR_WALK:
+            break
+    rep.kind = "dir"
+    rep.label = "Folder · %d%s file%s" % (count, "+" if seen > DIR_WALK else "", "" if count == 1 else "s")
+    dressed = [p for p in programs if dressed_up(p.rsplit("/", 1)[-1])]
+    if dressed:
+        rep.add("danger", "Hides a program behind a document name inside", [{"n": 0, "text": line_text(p)} for p in dressed[:8]])
+    if programs:
+        rep.add("caution", "%d program%s inside: %s" % (len(programs), "" if len(programs) == 1 else "s",
+                                                     ", ".join(p.rsplit("/", 1)[-1] for p in programs[:3])
+                                                     + (", …" if len(programs) > 3 else "")),
+                [{"n": 0, "text": line_text(p)} for p in programs[:8]])
+    if outside:
+        rep.add("caution", "Has links that point outside the folder", [{"n": 0, "text": line_text(p)} for p in outside[:8]])
+    if seen > DIR_WALK:
+        rep.add("info", "Only the first %d files were checked" % DIR_WALK)
+
+
+# --- the whole check
+
+
+def analyze(path, st, origin=None, detail=False):
+    """The safety verdict for one entry. Never runs or opens it beyond
+    reading bytes."""
+    rep = Report()
+    name = os.path.basename(path)
+    ext = ext_of(name)
+    origin = origin or {}
+
+    if BIDI.search(name):
+        rep.add("danger", "Its name uses hidden characters to fake the extension")
+    if re.search(r"\s{4,}\.[A-Za-z0-9]{1,8}$", name):
+        rep.add("danger", "Its name pads spaces to push the real extension out of view")
+    if dressed_up(name):
+        rep.add("danger", "Its name hides a program behind “.%s”" % name.lower().split(".")[-2].strip())
+
+    if stat.S_ISLNK(st.st_mode):
+        rep.kind = "link"
+        try:
+            target = os.readlink(path)
+        except OSError:
+            target = ""
+        rep.label = "Link"
+        rep.add("info", "Points to " + (clean(target, 200) or "nowhere"))
+        return rep.result(detail)
+    if stat.S_ISDIR(st.st_mode):
+        check_dir(rep, path)
+        return rep.result(detail)
+    if not stat.S_ISREG(st.st_mode):
+        rep.kind = "unknown"
+        rep.label = "Special file"
+        return rep.result(detail)
+
+    try:
+        head, tail = read_span(path, st.st_size)
+    except OSError:
+        rep.add("info", "Could not be read")
+        return rep.result(detail)
+
+    kind = sniff(head, name)
+    rep.kind = kind
+    expected = EXPECT.get(ext)
+    claimed = EXT.get(ext, "")
+
+    runs = kind in ("elf", "appimage", "pe", "macho", "script", "desktop", "lnk")
+    if runs and kind in ("script", "desktop") and ext in ("txt", "md", "log", "nfo"):
+        rep.add("caution", "Says it's text, but it's a %s" % KIND_LABEL[kind].lower())
+    elif runs and claimed in ("image", "video", "audio", "document", "text", "archive", "torrent"):
+        rep.add("danger", "Says it's .%s, but it's really a %s" % (ext, KIND_LABEL[kind].lower()))
+    elif expected and kind not in ("unknown", "text", "empty") and expected != kind and not (
+            expected == "zip" and kind in ("office", "jar", "apk")):
+        if KIND_GROUP.get(kind) in ("archive", "program", "package") and claimed in ("image", "video", "audio", "document"):
+            rep.add("caution", "Says it's .%s, but it's really a %s" % (ext, KIND_LABEL.get(kind, kind).lower()))
+        else:
+            rep.add("info", "Really a %s, not .%s" % (KIND_LABEL.get(kind, kind).lower(), ext))
+
+    host = origin.get("host", "")
+    where = (" from " + host) if host else ""
+    if host:
+        rep.add("info", "Downloaded from " + host, rank=90)
+    if origin.get("torrent"):
+        rep.add("info", "From a torrent in qBittorrent: " + clean(origin["torrent"], 120), rank=90)
+    if kind == "elf":
+        arch = elf_info(head)
+        rep.label = "Linux program (%s)" % arch
+        rep.add("caution", "Unknown native program%s: it runs as you, with your files" % where)
+    elif kind == "appimage":
+        rep.label = "AppImage (%s)" % elf_info(head)
+        rep.add("caution", "AppImage%s: it runs as you, with your files" % where)
+    elif kind == "pe":
+        flavour = pe_flavour(head)
+        rep.label = flavour or "Windows program"
+        rep.add("caution", "Windows program%s: runs only through Wine or Proton" % where)
+    elif kind == "macho":
+        rep.add("info", "A macOS program; it can't run here")
+    elif kind == "script":
+        interp = interpreter_of(head)
+        rep.label = {"sh": "Shell script", "bash": "Bash script", "zsh": "Zsh script", "dash": "Shell script",
+                     "python": "Python script", "python3": "Python script", "perl": "Perl script",
+                     "node": "Node script", "ruby": "Ruby script"}.get(interp, "Script")
+        scan_script(rep, head, st.st_size, interp, interp in ("sh", "bash", "zsh", "dash", "ksh", "ash", "env"))
+    elif kind == "text" and ext in ("sh", "bash", "zsh", "py", "pl", "rb", "ps1", "bat", "cmd", "vbs", "js"):
+        rep.kind = "script"
+        rep.label = {"py": "Python script", "ps1": "PowerShell script", "bat": "Windows batch file",
+                     "cmd": "Windows batch file", "vbs": "VBScript", "js": "JavaScript"}.get(ext, "Shell script")
+        scan_script(rep, head, st.st_size, "", ext in ("sh", "bash", "zsh"))
+        if ext in ("ps1", "bat", "cmd", "vbs"):
+            rep.add("caution", "Windows script: harmless here, but not on Windows")
+    elif kind == "desktop":
+        text = head[:65536].decode("utf-8", "replace")
+        m = re.search(r"^\s*Exec\s*=\s*(.*)$", text, re.M)
+        lines = []
+        if m:
+            n = text[:m.start()].count("\n") + 1
+            lines = [{"n": n, "text": line_text(m.group(0))}]
+        rep.add("caution", "A launcher: opening it runs its Exec line", lines)
+        scan_script(rep, head, st.st_size, "", False)
+        rep.label = "Desktop launcher"
+    elif kind == "lnk":
+        rep.add("caution", "Windows shortcut, a common way to hide a command")
+    elif kind == "zip":
+        check_zip(rep, path, st.st_size)
+    elif kind in ("tar", "gzip", "xz", "bzip2", "zstd"):
+        if not check_tar(rep, path, kind) and kind != "tar":
+            rep.label = KIND_LABEL.get(kind)
+    elif kind in ("7z", "rar"):
+        rep.add("info", "Contents not listed: no %s reader here" % ("7-Zip" if kind == "7z" else "RAR"))
+    elif kind == "pdf":
+        check_pdf(rep, head, tail)
+    elif kind == "ole":
+        check_ole(rep, head, ext)
+    elif kind == "deb" or kind == "rpm":
+        rep.add("caution", "A package: installing it runs its scripts as root")
+    elif kind == "iso":
+        rep.add("info", "A disk image: it runs nothing until you boot or mount it")
+
+    if st.st_mode & 0o111 and kind not in ("dir",):
+        rep.add("caution", "Marked as runnable (the executable bit is set)", rank=60)
+    if ext in ("docm", "xlsm", "pptm") and not any("macros" in r["text"] for r in rep.reasons):
+        rep.add("caution", "A macro-enabled Office file")
+    if kind == "empty":
+        rep.label = "Empty file"
+    return rep.result(detail)
+
+
+# ----------------------------------------------------------------- listing
+
+
+def cache_path():
+    return os.path.join(xdg("XDG_CACHE_HOME", ".cache"), "auxxed.downloads", "verdicts.json")
+
+
+def state_path():
+    return os.path.join(xdg("XDG_STATE_HOME", ".local/state"), "auxxed.downloads", "state.json")
+
+
+def load_json(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.loads(fh.read(4 << 20))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_json(path, data):
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, separators=(",", ":"))
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def cache_key(st):
+    return "%d:%d:%d:%d:%d" % (ANALYZER, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def scan(folder, old_days, cache, torrents, keys=None):
+    """The folder's newest entries, each with its verdict. cache maps
+    cache_key to a verdict and is updated in place."""
+    rows, partials, names = [], 0, set()
+    now = time.time()
+    old_cut = now - old_days * 86400
+    old_count = old_bytes = 0
+    total = 0
+    try:
+        with os.scandir(folder) as it:
+            for i, entry in enumerate(it):
+                if i >= SCAN_MAX:
+                    break
+                if entry.name.startswith("."):
+                    continue
+                names.add(entry.name)
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                rows.append((entry.name, st))
+    except OSError as exc:
+        return {"ok": False, "error": clean(str(exc), 200)}
+
+    files = []
+    for name, st in rows:
+        if is_partial(name):
+            partials += 1
+            continue
+        # Firefox keeps an empty placeholder beside NAME.part until it is done.
+        if any((name + suffix) in names for suffix in (".part", ".crdownload", ".download")):
+            partials += 1
+            continue
+        t = torrents.get(name)
+        if t and not t["complete"]:
+            partials += 1
+            continue
+        total += 1
+        size = st.st_size if not stat.S_ISDIR(st.st_mode) else 0
+        if st.st_mtime < old_cut:
+            old_count += 1
+            old_bytes += size
+        files.append((name, st, t))
+
+    files.sort(key=lambda f: (-f[1].st_mtime_ns, f[0]))
+    hidden = max(0, len(files) - LIST_MAX)
+    out = []
+    for name, st, t in files[:LIST_MAX]:
+        path = os.path.join(folder, name)
+        origin = origin_of(path)
+        if t:
+            origin["torrent"] = t["title"]
+        key = cache_key(st)
+        if keys is not None:
+            keys.add(key)
+        verdict = cache.get(key)
+        tag = origin.get("host", "") + "|" + origin.get("torrent", "")
+        if not isinstance(verdict, dict) or verdict.get("_origin") != tag:
+            settled = now - st.st_mtime > SETTLE_S
+            verdict = analyze(path, st, origin)
+            verdict["_origin"] = tag
+            if settled:
+                cache[key] = verdict
+        is_dir = stat.S_ISDIR(st.st_mode)
+        row = {
+            "name": clean_name(name),
+            "path": path if valid_text(path) else "",
+            "size": 0 if is_dir else st.st_size,
+            "mtime": int(st.st_mtime_ns // 1000000),
+            "isDir": is_dir,
+            "isLink": stat.S_ISLNK(st.st_mode),
+            "exec": bool(st.st_mode & 0o111) and not is_dir,
+            "settled": now - st.st_mtime > SETTLE_S,
+            "arrived": int(max(st.st_mtime_ns, st.st_ctime_ns) // 1000000),
+            "id": "%d:%d" % (st.st_ino, st.st_dev),
+            "origin": origin,
+        }
+        for k in ("verdict", "kind", "group", "label", "summary", "reasons", "embedded", "entries"):
+            if k in verdict:
+                row[k] = verdict[k]
+        out.append(row)
+    return {
+        "ok": True,
+        "dir": folder,
+        "display": display_path(folder),
+        "files": out,
+        "total": total,
+        "hidden": hidden,
+        "partials": partials,
+        "old": {"count": old_count, "bytes": old_bytes, "days": old_days},
+    }
+
+
+def valid_text(s):
+    return "\n" not in s and "\r" not in s and "\0" not in s
+
+
+def clean_name(name):
+    """The name as shown: controls and bidi marks made visible as spaces."""
+    return CONTROLS.sub("�", name)[:300]
+
+
+def trim_cache(cache, rows_keys):
+    if len(cache) <= CACHE_MAX:
+        return
+    for k in list(cache):
+        if k not in rows_keys:
+            del cache[k]
+        if len(cache) <= CACHE_MAX:
+            break
+
+
+def dir_signature(folder):
+    try:
+        st = os.stat(folder)
+        return (st.st_mtime_ns, st.st_ino, torrent_mtime())
+    except OSError:
+        return None
+
+
+def emit(obj):
+    try:
+        sys.stdout.write(json.dumps(obj, separators=(",", ":"), ensure_ascii=True) + "\n")
+        sys.stdout.flush()
+        return True
+    except (BrokenPipeError, OSError):
+        return False
+
+
+ANNOUNCED_MAX = 300
+
+
+def arrivals(files, watermark, announced, now_ms):
+    """(rows to announce, new watermark, new announced list). A row is news
+    once it has settled, did not come from qBittorrent (which announces its
+    own) and arrived after the watermark."""
+    fresh = []
+    known = set(announced)
+    announced = list(announced)
+    for f in files:
+        if not f.get("settled") or f.get("origin", {}).get("torrent") or f["arrived"] <= watermark:
+            continue
+        if f["id"] in known:
+            continue
+        known.add(f["id"])
+        announced.append(f["id"])
+        fresh.append({k: f.get(k) for k in ("name", "path", "size", "isDir", "verdict", "summary", "label", "id")})
+    # Everything settled and older than a minute has been considered.
+    watermark = max(watermark, now_ms - 60000)
+    return fresh, watermark, announced[-ANNOUNCED_MAX:]
+
+
+def cmd_watch(setting, old_days, args):
+    if args:
+        return {"ok": False, "error": "watch takes no arguments"}
+    cache = load_json(cache_path()).get("v")
+    cache = cache if isinstance(cache, dict) else {}
+    state = load_json(state_path())
+    seen_at = state.get("seenAt") if isinstance(state.get("seenAt"), int) else int(time.time() * 1000)
+    # Arrivals are announced once: anything newer than the watermark that is
+    # not in the announced list. Both survive a restart, so a shell reload
+    # neither repeats old news nor drops what landed meanwhile.
+    watermark = state.get("watermark") if isinstance(state.get("watermark"), int) else int(time.time() * 1000)
+    announced = [a for a in state.get("announced", []) if isinstance(a, str)][-ANNOUNCED_MAX:]
+
+    def save_state():
+        save_json(state_path(), {"seenAt": seen_at, "watermark": watermark, "announced": announced})
+
+    last_sig, last_body, next_full, force = None, None, 0.0, True
+    cache_dirty_at, cache_size, keys = 0.0, len(cache), set()
+    buf = b""
+    folder = resolve_dir(setting)
+    while True:
+        try:
+            ready, _, _ = select.select([0], [], [], 1.0)
+        except (OSError, ValueError):
+            return None
+        if ready:
+            try:
+                chunk = os.read(0, 4096)
+            except OSError:
+                chunk = b""
+            if not chunk:
+                break
+            buf = (buf + chunk)[-8192:]
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                words = line.decode("utf-8", "replace").split()
+                if words == ["rescan"]:
+                    force = True
+                elif len(words) == 2 and words[0] == "seen" and MS_RE.fullmatch(words[1]):
+                    seen_at = int(words[1])
+                    save_state()
+                    force = True
+        now = time.time()
+        if folder is None or force and resolve_dir(setting) != folder:
+            folder = resolve_dir(setting)
+        if folder is None:
+            body = {"type": "scan", "ok": False, "error": "No download folder", "seenAt": seen_at}
+            text = json.dumps(body, sort_keys=True)
+            if text != last_body:
+                last_body = text
+                if not emit(dict(body, now=int(now * 1000))):
+                    break
+            force = False
+            continue
+        sig = dir_signature(folder)
+        if not force and sig == last_sig and now < next_full:
+            continue
+        torrents = qbt_torrents(folder)
+        keys = set()
+        result = scan(folder, old_days, cache, torrents, keys)
+        last_sig, force = sig, False
+        unsettled = result.get("ok") and any(not f["settled"] for f in result["files"])
+        next_full = now + (1 if unsettled else FULL_EVERY)
+        body = dict(result, type="scan", seenAt=seen_at)
+        if result.get("ok"):
+            fresh, watermark, announced = arrivals(result["files"], watermark, announced, int(now * 1000))
+            if fresh:
+                body["arrived"] = fresh
+                save_state()
+        text = json.dumps(body, sort_keys=True)
+        if text != last_body:
+            last_body = text
+            if not emit(dict(body, now=int(now * 1000))):
+                break
+        if len(cache) != cache_size:
+            cache_size = len(cache)
+            cache_dirty_at = cache_dirty_at or now
+        if cache_dirty_at and now - cache_dirty_at > 5:
+            trim_cache(cache, keys)
+            save_json(cache_path(), {"v": cache})
+            cache_dirty_at = 0.0
+    if cache_dirty_at:
+        save_json(cache_path(), {"v": cache})
+    return None
+
+
+def checked_path(setting, raw):
+    """(folder, resolved path) for a path inside the download folder, or an
+    error message."""
+    folder = resolve_dir(setting)
+    if folder is None:
+        return None, "No download folder"
+    if not isinstance(raw, str) or not raw.startswith("/") or not valid_text(raw):
+        return None, "Give an absolute path"
+    real = os.path.realpath(raw)
+    if not inside(real, folder):
+        return None, "Only files in %s are checked" % display_path(folder)
+    if not os.path.lexists(real):
+        return None, "No such file"
+    return (folder, real), ""
+
+
+def cmd_check(setting, _old_days, args):
+    if len(args) != 1:
+        return {"ok": False, "error": "check takes one path"}
+    found, error = checked_path(setting, args[0])
+    if not found:
+        return {"ok": False, "error": error, "path": clean(args[0], 300)}
+    folder, real = found
+    try:
+        st = os.lstat(real)
+    except OSError:
+        return {"ok": False, "error": "No such file"}
+    origin = origin_of(real)
+    if os.path.dirname(real) == folder:
+        t = qbt_torrents(folder).get(os.path.basename(real))
+        if t:
+            origin["torrent"] = t["title"]
+    result = analyze(real, st, origin, detail=True)
+    result.update({
+        "ok": True,
+        "path": real,
+        "name": clean_name(os.path.basename(real)),
+        "size": st.st_size if not stat.S_ISDIR(st.st_mode) else 0,
+        "mtime": int(st.st_mtime_ns // 1000000),
+        "origin": origin,
+        "static": True,
+    })
+    return result
+
+
+def cmd_move(setting, _old_days, args):
+    if len(args) != 2:
+        return {"ok": False, "error": "move takes a path and a folder"}
+    found, error = checked_path(setting, args[0])
+    if not found:
+        return {"ok": False, "error": error}
+    folder, real = found
+    if os.path.dirname(real) != folder:
+        return {"ok": False, "error": "Only entries directly in %s are moved" % display_path(folder)}
+    dest = args[1]
+    if dest.startswith("~/") or dest == "~":
+        dest = home() + dest[1:]
+    if not dest.startswith("/") or not valid_text(dest):
+        return {"ok": False, "error": "The destination must be an absolute folder"}
+    dest = os.path.realpath(dest)
+    if not os.path.isdir(dest):
+        return {"ok": False, "error": "%s is not a folder" % display_path(dest)}
+    if dest == folder or inside(dest, real):
+        return {"ok": False, "error": "It is already there"}
+    target = os.path.join(dest, os.path.basename(real))
+    if os.path.lexists(target):
+        return {"ok": False, "error": "%s already has a %s" % (display_path(dest), clean_name(os.path.basename(real)))}
+    try:
+        os.rename(real, target)
+    except OSError as exc:
+        if exc.errno != 18:  # EXDEV: another filesystem, so copy then remove
+            return {"ok": False, "error": clean(exc.strerror or "Could not move it", 200)}
+        try:
+            shutil.move(real, target)
+        except (OSError, shutil.Error) as exc2:
+            return {"ok": False, "error": clean(str(exc2), 200)}
+    return {"ok": True, "path": target, "message": "Moved to " + display_path(dest)}
+
+
+COMMANDS = {"watch": cmd_watch, "check": cmd_check, "move": cmd_move}
+
+
+def main(argv):
+    setting, old_days = "", 30
+    while argv and argv[0].startswith("--"):
+        if len(argv) < 2:
+            break
+        if argv[0] == "--dir":
+            setting = argv[1]
+        elif argv[0] == "--old-days" and re.fullmatch(r"[0-9]{1,4}", argv[1]) and 1 <= int(argv[1]) <= 3650:
+            old_days = int(argv[1])
+        else:
+            break
+        argv = argv[2:]
+    if not argv or argv[0] not in COMMANDS:
+        emit({"ok": False, "error": "usage: downloads.py [--dir D] [--old-days N] " + "|".join(COMMANDS)})
+        return 2
+    result = COMMANDS[argv[0]](setting, old_days, argv[1:])
+    if result is None:
+        return 0
+    emit(result)
+    return 0 if result.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

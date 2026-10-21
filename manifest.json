@@ -1,0 +1,89 @@
+{
+  "schemaVersion": 1,
+  "id": "auxxed.downloads",
+  "name": "Downloads",
+  "version": "1.0.0",
+  "author": "Auxxed",
+  "license": "MIT",
+  "description": "Your download folder in the bar, newest first, with a safety glance on every file before anything runs: Safe-looking, Look first or Danger, worked out from the file's bytes (real type against its name, red flags in scripts, self-extracting installers, programs and path tricks inside archives, Office macros, PDF scripts), with the matching lines. Open, show in the folder, copy, move, trash, or drag a file out. It tells you when a download lands.",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Downloads",
+    "description": "Recent downloads with a safety check. Left click opens the panel, right click opens the folder.",
+    "category": "Files",
+    "aliases": [
+      "downloads",
+      "files",
+      "safety",
+      "malware",
+      "recent"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "notify": true,
+      "showCount": true,
+      "folder": "",
+      "moveTo": "~/Work",
+      "oldDays": 30,
+      "filter": "all"
+    },
+    "schema": [
+      {
+        "key": "notify",
+        "type": "boolean",
+        "label": "Tell me when downloads finish",
+        "description": "One notification per download, with its verdict. Torrents are left to the qBittorrent plugin.",
+        "defaultValue": true
+      },
+      {
+        "key": "showCount",
+        "type": "boolean",
+        "label": "Count new downloads in the bar",
+        "description": "The number beside the glyph until you open the panel.",
+        "defaultValue": true
+      },
+      {
+        "key": "folder",
+        "type": "string",
+        "label": "Download folder",
+        "description": "Empty for the XDG download folder (~/.config/user-dirs.dirs).",
+        "defaultValue": ""
+      },
+      {
+        "key": "moveTo",
+        "type": "string",
+        "label": "Move to",
+        "description": "Where the Move button sends a file.",
+        "defaultValue": "~/Work"
+      },
+      {
+        "key": "oldDays",
+        "type": "number",
+        "label": "Old after (days)",
+        "description": "Files older than this are counted for cleanup. Nothing is deleted on its own.",
+        "defaultValue": 30
+      },
+      {
+        "key": "filter",
+        "type": "enum",
+        "label": "File list",
+        "options": [
+          "all",
+          "new",
+          "look",
+          "old"
+        ],
+        "description": "Which files the panel lists.",
+        "defaultValue": "all"
+      }
+    ]
+  }
+}

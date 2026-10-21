@@ -1,0 +1,319 @@
+import QtQuick
+import Quickshell.Io
+import "Downloads.js" as D
+
+// One per shell, shared by the bar widget on every monitor. It keeps one
+// watcher running (bridge/downloads.py watch), which stats the download
+// folder once a second and prints a JSON line only when the listing
+// changes, each entry with its safety verdict. Detail checks, moves and
+// trashing run as separate one-shot processes, one at a time.
+//
+// The watcher dies with a plugin reload; the new Service starts a fresh one,
+// and everything it needs to pick up where it left off (when the panel was
+// last opened, what was already announced, the verdict cache) lives in
+// ~/.local/state/auxxed.downloads and ~/.cache/auxxed.downloads.
+Item {
+  id: root
+
+  property var shell: null
+  property var manifest: null
+
+  // The bar widget that answers IPC, sends notifications and hands over
+  // the settings below.
+  property var owner: null
+  property string folderSetting: ""
+  property int oldDays: 30
+  property bool configured: false
+
+  readonly property string bridgePath: {
+    var url = String(Qt.resolvedUrl("bridge/downloads.py"))
+    return url.indexOf("file://") === 0 ? url.slice(7) : url
+  }
+
+  function bridge(args) {
+    return ["/usr/bin/python3", "-I", "-S", root.bridgePath,
+            "--dir", root.folderSetting, "--old-days", String(root.oldDays)].concat(args)
+  }
+
+  // ---------------------------------------------------------------- state
+
+  property bool ready: false
+  property var scan: D.emptyScan()
+  property bool watching: false
+  // Epoch ms of the last panel open, from the watcher (it keeps it on disk).
+  property double seenAt: 0
+  // Ticks while the panel is open so ages stay true; otherwise once a minute.
+  property double now: Date.now()
+
+  property bool busy: false
+  property string action: ""
+  property string actionTarget: ""
+  property string lastError: ""
+  property string notice: ""
+
+  signal arrived(var rows)
+  signal finished(bool ok, string what, string message)
+  signal checked(string path, var result)
+
+  readonly property int maxLine: 4 * 1024 * 1024
+
+  function parse(text) {
+    var trimmed = String(text || "").replace(/^\s+|\s+$/g, "")
+    if (trimmed === "" || trimmed.length > maxLine) return null
+    try {
+      var msg = JSON.parse(trimmed)
+      return msg && typeof msg === "object" && !(msg instanceof Array) ? msg : null
+    } catch (e) {
+      return null
+    }
+  }
+
+  // --------------------------------------------------------------- watcher
+
+  property int failures: 0
+  property double startedAt: 0
+
+  function applyScan(msg) {
+    var s = D.cleanScan(msg)
+    if (s.seenAt > 0) root.seenAt = s.seenAt
+    scan = s
+    ready = true
+    if (s.arrived.length > 0) arrived(s.arrived)
+  }
+
+  function send(line) {
+    if (watcher.running) watcher.write(line + "\n")
+  }
+
+  function rescan() { send("rescan") }
+
+  function markSeen() {
+    var ms = Math.floor(Date.now())
+    root.seenAt = ms
+    // A fresh copy so the bar's count drops at once.
+    var s = scan
+    s.seenAt = ms
+    scan = s
+    scanChanged()
+    send("seen " + ms)
+  }
+
+  function restartWatcher() {
+    if (!configured) return
+    if (watcher.running) {
+      root.restartPending = true
+      watcher.signal(15)
+    } else {
+      respawn.stop()
+      watcher.running = true
+    }
+  }
+  property bool restartPending: false
+
+  Process {
+    id: watcher
+    command: root.bridge(["watch"])
+    stdinEnabled: true
+    stdout: SplitParser {
+      splitMarker: "\n"
+      onRead: function(line) {
+        if (line.length > root.maxLine) return
+        var msg = root.parse(line)
+        if (msg) root.applyScan(msg)
+      }
+    }
+    onStarted: root.startedAt = Date.now()
+    onExited: function(exitCode) {
+      if (root.restartPending) {
+        root.restartPending = false
+        root.failures = 0
+        watcher.running = true
+        return
+      }
+      // A watcher that ran for a healthy minute starts the count again.
+      if (Date.now() - root.startedAt > 60000) root.failures = 0
+      root.failures++
+      respawn.interval = D.backoff(root.failures)
+      respawn.restart()
+    }
+  }
+
+  Timer {
+    id: respawn
+    repeat: false
+    onTriggered: if (root.configured && !watcher.running) watcher.running = true
+  }
+
+  // Settings arrive from the leader; the first push starts the watcher.
+  onFolderSettingChanged: restartWatcher()
+  onOldDaysChanged: restartWatcher()
+  onConfiguredChanged: if (configured) restartWatcher()
+
+  Timer {
+    interval: root.watching ? 15000 : 60000
+    running: true
+    repeat: true
+    onTriggered: root.now = Date.now()
+  }
+
+  onWatchingChanged: {
+    root.now = Date.now()
+    if (watching) rescan()
+  }
+
+  // ---------------------------------------------------------------- checks
+  //
+  // The full verdict with matched lines, for the safety sheet and for IPC
+  // `check`. One at a time; a request while one runs replaces the queued one.
+
+  property var checks: ({})
+  property var checkOrder: []
+  property string checkBuf: ""
+  property string checkPath: ""
+  property string checkQueued: ""
+
+  function requestCheck(path) {
+    var p = D.cleanCheckArg(path)
+    if (p === "") return false
+    if (checkProc.running) {
+      if (p !== checkPath) checkQueued = p
+      return true
+    }
+    checkPath = p
+    checkBuf = ""
+    checkProc.command = bridge(["check", p])
+    checkProc.running = true
+    return true
+  }
+
+  function storeCheck(path, result) {
+    var map = checks
+    var order = checkOrder.filter(function(k) { return k !== path })
+    order.push(path)
+    map[path] = { at: Date.now(), result: result }
+    while (order.length > 40) delete map[order.shift()]
+    checkOrder = order
+    checks = map
+    checksChanged()
+  }
+
+  function cachedCheck(path, maxAgeMs) {
+    var hit = checks[path]
+    return hit && Date.now() - hit.at <= maxAgeMs ? hit.result : null
+  }
+
+  Process {
+    id: checkProc
+    stdout: SplitParser {
+      splitMarker: ""
+      onRead: function(chunk) {
+        if (root.checkBuf.length + chunk.length <= 1024 * 1024) root.checkBuf += chunk
+        else checkProc.signal(15)
+      }
+    }
+    onExited: function(exitCode) {
+      var result = D.cleanCheck(root.parse(root.checkBuf))
+      var path = root.checkPath
+      root.checkBuf = ""
+      root.checkPath = ""
+      root.storeCheck(path, result)
+      root.checked(path, result)
+      if (root.checkQueued !== "") {
+        var next = root.checkQueued
+        root.checkQueued = ""
+        root.requestCheck(next)
+      }
+    }
+  }
+
+  // A check stuck on a slow disk is stopped after 20 s.
+  Timer {
+    interval: 20000
+    running: checkProc.running
+    onTriggered: checkProc.signal(15)
+  }
+
+  // --------------------------------------------------------------- actions
+
+  property string actionBuf: ""
+
+  // Only paths the watcher listed are acted on.
+  function listed(path) {
+    var files = scan.files
+    for (var i = 0; i < files.length; i++) if (files[i].path === path) return files[i]
+    return null
+  }
+
+  function start(kind, command, target) {
+    if (busy) {
+      lastError = "Busy with the last request"
+      return false
+    }
+    busy = true
+    action = kind
+    actionTarget = target
+    lastError = ""
+    notice = ""
+    actionBuf = ""
+    actionProc.command = command
+    actionProc.running = true
+    return true
+  }
+
+  function moveFile(path, dest) {
+    var f = listed(path)
+    if (!f || !/^(~|\/)/.test(String(dest)) || /[\n\r\u0000]/.test(String(dest))) return false
+    return start("move", bridge(["move", f.path, String(dest)]), f.path)
+  }
+
+  // gio trash moves it to the desktop's Trash, where it can be restored.
+  function trashFile(path) {
+    var f = listed(path)
+    if (!f) return false
+    return start("trash", ["/usr/bin/gio", "trash", "--", f.path], f.path)
+  }
+
+  Process {
+    id: actionProc
+    stdout: SplitParser {
+      splitMarker: ""
+      onRead: function(chunk) {
+        if (root.actionBuf.length + chunk.length <= 65536) root.actionBuf += chunk
+      }
+    }
+    onExited: function(exitCode) {
+      var kind = root.action
+      var target = root.actionTarget
+      var ok, text
+      if (kind === "trash") {
+        ok = exitCode === 0
+        text = ok ? "Moved to the Trash" : "Could not move it to the Trash"
+      } else {
+        var msg = root.parse(root.actionBuf)
+        ok = !!msg && msg.ok === true
+        text = msg ? D.plain(ok ? msg.message : msg.error, 300) : "The bridge stopped unexpectedly"
+      }
+      root.actionBuf = ""
+      root.busy = false
+      root.action = ""
+      root.actionTarget = ""
+      if (ok) root.notice = text
+      else root.lastError = text
+      root.finished(ok, kind, text)
+      root.rescan()
+      void target
+    }
+  }
+
+  Timer {
+    interval: 120000
+    running: actionProc.running
+    onTriggered: actionProc.signal(15)
+  }
+
+  Timer {
+    interval: 5000
+    running: root.notice !== ""
+    onTriggered: root.notice = ""
+  }
+}

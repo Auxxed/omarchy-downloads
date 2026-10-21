@@ -274,6 +274,12 @@ test("detail reasons keep their lines, capped", () => {
     { ok: false, error: "Only files in ~/Downloads are checked", path: "" })
 })
 
+test("script lines keep their operators but lose controls", () => {
+  const c = D.cleanCheck({ ok: true, name: "a.sh", path: "/d/a.sh", verdict: "look",
+    reasons: [{ level: "info", text: "Stops other programs", lines: [{ n: 566, text: "killall x && y & disown 2>&1 <in \u202e\u0007" }] }] })
+  assert.strictEqual(c.reasons[0].lines[0].text, "killall x && y & disown 2>&1 <in ")
+})
+
 test("old line", () => {
   assert.strictEqual(D.oldLine({ count: 12, bytes: 4.3e9, days: 30 }), "12 files older than 30 days · 4.3 GB")
   assert.strictEqual(D.oldLine({ count: 0, bytes: 0, days: 30 }), "")

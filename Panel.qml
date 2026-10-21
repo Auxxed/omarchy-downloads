@@ -1181,11 +1181,12 @@ Panel {
               width: Style.space(6)
               height: width
               radius: width / 2
-              anchors.verticalCenter: parent.verticalCenter
+              y: Math.max(0, Math.round(reasonText.font.pixelSize * 0.7 - width / 2))
               color: modelData.level === "danger" ? root.urgent : (modelData.level === "caution" ? Color.accent : root.faint)
             }
 
             Text {
+              id: reasonText
               textFormat: Text.PlainText
               width: parent.width - Style.space(12)
               wrapMode: Text.WordWrap
@@ -1237,7 +1238,7 @@ Panel {
         textFormat: Text.PlainText
         width: parent.width
         wrapMode: Text.WordWrap
-        text: (rowItem.f && D.originTip(rowItem.f) !== "" ? D.originTip(rowItem.f).split("\n")[0] + "\n" : "")
+        text: (rowItem.f && rowItem.f.origin.url !== "" ? rowItem.f.origin.url + "\n" : "")
           + "A quick static check of its bytes, not an antivirus. Nothing was run."
         color: root.faint
         font.family: root.fontFamily

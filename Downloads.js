@@ -60,6 +60,13 @@ function plain(value, limit, keepLines) {
   return s.slice(0, limit || 200)
 }
 
+// A script line for a PlainText sink: shown as written (& < > kept), only
+// controls and bidi marks removed, capped.
+function lineText(value) {
+  var s = String(value === undefined || value === null ? "" : value)
+  return s.replace(/[\u0000-\u0008\u000a-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, "").slice(0, 200)
+}
+
 // One line for a notification: plain, capped, and never read as an option.
 function noticeText(value, limit) {
   return plain(value, limit || 200).replace(/^[\s-]+/, "")
@@ -112,7 +119,7 @@ function cleanReason(raw, detail) {
     for (var i = 0; lines && i < lines.length && out.lines.length < 8; i++) {
       var l = lines[i]
       if (!l || typeof l !== "object") continue
-      out.lines.push({ n: whole(l.n, 1e9), text: plain(l.text, 200) })
+      out.lines.push({ n: whole(l.n, 1e9), text: lineText(l.text) })
     }
     out.more = whole(raw.more, 1e9)
   }

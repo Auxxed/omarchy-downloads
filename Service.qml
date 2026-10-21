@@ -91,10 +91,9 @@ Item {
     var ms = Math.floor(Date.now())
     root.seenAt = ms
     // A fresh copy so the bar's count drops at once.
-    var s = scan
+    var s = Object.assign({}, scan)
     s.seenAt = ms
     scan = s
-    scanChanged()
     send("seen " + ms)
   }
 
@@ -133,6 +132,8 @@ Item {
       // A watcher that ran for a healthy minute starts the count again.
       if (Date.now() - root.startedAt > 60000) root.failures = 0
       root.failures++
+      // Said once per streak: the panel shows it until the watcher is back.
+      if (root.failures === 3) root.applyScan({ type: "scan", ok: false, error: "The folder watcher keeps stopping; retrying", seenAt: root.seenAt })
       respawn.interval = D.backoff(root.failures)
       respawn.restart()
     }
@@ -283,7 +284,6 @@ Item {
     }
     onExited: function(exitCode) {
       var kind = root.action
-      var target = root.actionTarget
       var ok, text
       if (kind === "trash") {
         ok = exitCode === 0
@@ -301,7 +301,6 @@ Item {
       else root.lastError = text
       root.finished(ok, kind, text)
       root.rescan()
-      void target
     }
   }
 

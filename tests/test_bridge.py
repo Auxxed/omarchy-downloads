@@ -528,8 +528,11 @@ class Watcher(Base):
             proc.wait(timeout=10)
             proc.stdout.close()
         self.assertEqual(proc.returncode, 0)
-        with open(os.path.join(self.env["XDG_STATE_HOME"], "auxxed.downloads", "state.json")) as fh:
+        state_file = os.path.join(self.env["XDG_STATE_HOME"], "auxxed.downloads", "state.json")
+        with open(state_file) as fh:
             state = json.load(fh)
+        self.assertEqual(os.stat(state_file).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(os.path.dirname(state_file)).st_mode & 0o777, 0o700)
         self.assertEqual(state["seenAt"], 1234567)
         self.assertEqual(len(state["announced"]), 1)
 

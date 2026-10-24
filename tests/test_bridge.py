@@ -339,6 +339,18 @@ class Listing(Base):
         self.assertEqual(result["partials"], 4)
         self.assertEqual(result["total"], 1)
 
+    def test_an_aria2_download_is_partial_until_its_control_file_goes(self):
+        self.put("big.iso", b"x" * 10)
+        self.put("big.iso.aria2", b"x")
+        self.put("done.txt", b"hello")
+        result = dl.scan(self.dir, 30, {}, {})
+        self.assertEqual([f["name"] for f in result["files"]], ["done.txt"])
+        self.assertEqual(result["partials"], 1)
+        os.unlink(os.path.join(self.dir, "big.iso.aria2"))
+        result = dl.scan(self.dir, 30, {}, {})
+        self.assertEqual(sorted(f["name"] for f in result["files"]), ["big.iso", "done.txt"])
+        self.assertEqual(result["partials"], 0)
+
     def test_newest_first_hidden_files_skipped_and_old_counted(self):
         self.put(".hidden", b"x")
         self.put("old.bin", b"12345", age=40 * 86400)

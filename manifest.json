@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "auxxed.downloads",
   "name": "Downloads",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "Auxxed",
   "license": "MIT",
-  "description": "Your download folder in the bar, newest first, with a safety glance on every file before anything runs: Safe-looking, Look first or Danger, worked out from the file's bytes (real type against its name, red flags in scripts, self-extracting installers, programs and path tricks inside archives, Office macros, PDF scripts), with the matching lines. Open, show in the folder, copy, move, trash, or drag a file out. It tells you when a download lands.",
+  "description": "Your download folder in the bar, newest first, with a safety glance on every file before anything runs: Safe-looking, Look first or Danger, worked out from the file's bytes (real type against its name, red flags in scripts, self-extracting installers, programs and path tricks inside archives, Office macros, PDF scripts), with the matching lines. Open, show in the folder, copy, move, trash, or drag a file out. It tells you when a download lands. Turbo hands big Firefox downloads to aria2, which pulls each one over many connections and learns the best count for every site.",
   "kinds": [
     "service",
     "bar-widget"
@@ -16,14 +16,17 @@
   },
   "barWidget": {
     "displayName": "Downloads",
-    "description": "Recent downloads with a safety check. Left click opens the panel, right click opens the folder.",
+    "description": "Recent downloads with a safety check, and Turbo's speed while a big download runs. Left click opens the panel, right click opens the folder.",
     "category": "Files",
     "aliases": [
       "downloads",
       "files",
       "safety",
       "malware",
-      "recent"
+      "recent",
+      "turbo",
+      "aria2",
+      "accelerator"
     ],
     "allowMultiple": false,
     "defaultSection": "right",
@@ -33,7 +36,8 @@
       "folder": "",
       "moveTo": "~/Work",
       "oldDays": 30,
-      "filter": "all"
+      "filter": "all",
+      "turbo": true
     },
     "schema": [
       {
@@ -41,6 +45,13 @@
         "type": "boolean",
         "label": "Tell me when downloads finish",
         "description": "One notification per download, with its verdict. Torrents are left to the qBittorrent plugin.",
+        "defaultValue": true
+      },
+      {
+        "key": "turbo",
+        "type": "boolean",
+        "label": "Turbo downloads",
+        "description": "Big downloads through aria2 over many connections, tuned per site. Off hides Turbo; aria2 keeps running until you stop auxxed-turbo.service.",
         "defaultValue": true
       },
       {

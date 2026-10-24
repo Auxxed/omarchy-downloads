@@ -2,7 +2,8 @@
 """Static checks that keep the plugin inside the marketplace's security
 rules: plain-text QML sinks, absolute argv-only processes, no shell strings,
 no invisible characters, a bridge that never runs or imports what it
-checks and has no network, read-only IPC, a valid manifest.
+checks and has no network, a Turbo bridge that only talks to 127.0.0.1,
+read-only IPC, a valid manifest.
 
     python3 -I tests/test_hardening.py
 """
@@ -104,13 +105,14 @@ class Hardening(unittest.TestCase):
                     found.append(f"{path.relative_to(ROOT)}:{n}")
         self.assertEqual(found, [], "write glyphs and controls as escapes")
 
-    def test_bridge_never_writes_into_the_plugin(self):
-        text = (ROOT / "bridge" / "downloads.py").read_text()
-        self.assertIn("sys.dont_write_bytecode = True", text)
-        # Its cache and state live in the XDG folders, never next to it.
-        self.assertNotIn("__file__", text)
-        for path in re.findall(r'xdg\("XDG_\w+", "([^"]+)"\)', text):
-            self.assertIn(path, (".cache", ".local/state", ".local/share", ".config"))
+    def test_bridges_never_write_into_the_plugin(self):
+        for name in ("downloads.py", "turbo.py"):
+            text = (ROOT / "bridge" / name).read_text()
+            self.assertIn("sys.dont_write_bytecode = True", text, name)
+            # Cache and state live in the XDG folders, never next to them.
+            self.assertNotIn("__file__", text, name)
+            for path in re.findall(r'xdg\("XDG_\w+", "([^"]+)"\)', text):
+                self.assertIn(path, (".cache", ".local/state", ".local/share", ".config"), name)
 
     def test_bridge_never_runs_what_it_checks(self):
         text = (ROOT / "bridge" / "downloads.py").read_text()
@@ -126,28 +128,48 @@ class Hardening(unittest.TestCase):
             self.assertNotIn(banned, text, banned)
 
     def test_reads_are_capped(self):
-        text = (ROOT / "bridge" / "downloads.py").read_text()
-        for line in text.splitlines():
-            if re.search(r"\.read\(\s*\)", line):
-                self.fail("uncapped read: " + line.strip())
+        for name in ("downloads.py", "turbo.py"):
+            for line in (ROOT / "bridge" / name).read_text().splitlines():
+                if re.search(r"\.read\(\s*\)", line):
+                    self.fail("uncapped read in %s: %s" % (name, line.strip()))
+
+    def test_turbo_only_talks_to_aria2_on_localhost(self):
+        text = (ROOT / "bridge" / "turbo.py").read_text()
+        hosts = re.findall(r"HTTPConnection\(([^,]+),", text)
+        self.assertEqual(hosts, ['"127.0.0.1"'])
+        for banned in ("urlopen", "urllib.request", "HTTPSConnection", "import socket", "requests", "rpc-listen-all=true",
+                       "exec(", "eval(", "os.exec", "os.spawn", "os.posix_spawn", "pickle", "marshal", "importlib"):
+            self.assertNotIn(banned, text, banned)
+        self.assertIn('"rpc-listen-all=false"', text)
+        # The secret file is private, and the secret never rides a command line.
+        self.assertIn("write_file(conf_path(), conf_text(folder, port, secret), 0o600)", text)
+        service = (ROOT / "Service.qml").read_text()
+        self.assertIn('command: ["/usr/bin/wl-copy"]', service)
+        for path in sources(".qml"):
+            argv = re.findall(r'\["/usr/bin/wl-copy"[^\]]*\]', path.read_text())
+            self.assertFalse([a for a in argv if re.search(r"secret|pendingCopy", a, re.I)], path.name)
 
     def test_ipc_only_reads(self):
         text = (ROOT / "Panel.qml").read_text()
         handlers = list(blocks(text, "IpcHandler"))
         self.assertEqual(len(handlers), 1)
         methods = re.findall(r"function (\w+)\(", handlers[0][1])
-        self.assertEqual(sorted(methods), ["check", "close", "open", "status", "toggle"])
-        # check only reads: it asks the Service for a verdict and nothing else.
+        self.assertEqual(sorted(methods), ["check", "close", "open", "status", "toggle", "turbo"])
+        # check and turbo only read: they ask the Service and nothing else.
         body = handlers[0][1]
-        for banned in ("moveFile", "trashFile", "execDetached", "openFile"):
+        for banned in ("moveFile", "trashFile", "execDetached", "openFile", "turboCommand", "turboDo",
+                       "setupTurbo", "startTurbo", "copySecret", "cancelTurbo"):
             self.assertNotIn(banned, body, banned)
 
     def test_nothing_runnable_reaches_xdg_open_unchecked(self):
         text = (ROOT / "Panel.qml").read_text()
         # Every xdg-open of a file sits behind D.openAction() saying "open"
-        # or "folder"; the folder itself is the only other target.
+        # or "folder"; the folder itself and the add-on's fixed page are the
+        # only other targets.
         for match in re.finditer(r'"/usr/bin/xdg-open",\s*([^\]]+)\]', text):
-            self.assertIn(match.group(1).strip(), ("f.path", "dir", "root.scan.dir"), match.group(0))
+            self.assertIn(match.group(1).strip(), ("f.path", "dir", "root.scan.dir", "D.ADDON_URL"), match.group(0))
+        js = (ROOT / "Downloads.js").read_text()
+        self.assertIn('var ADDON_URL = "https://addons.mozilla.org/firefox/addon/aria2-extension/"', js)
         self.assertIn('"/usr/bin/less", "-L", "--"', text)
 
     def test_manifest(self):

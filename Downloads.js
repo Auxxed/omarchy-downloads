@@ -36,7 +36,14 @@ var GLYPH = {
   trash: "\u{F01B4}",
   alert: "\u{F0028}",
   up: "\u{F0143}",
-  down: "\u{F0140}"
+  down: "\u{F0140}",
+  turbo: "\u{F0463}",
+  pause: "\u{F03E4}",
+  play: "\u{F040A}",
+  retry: "\u{F0450}",
+  cancel: "\u{F0156}",
+  key: "\u{F0306}",
+  addon: "\u{F0431}"
 }
 
 var GROUPS = ["folder", "file", "image", "video", "audio", "pdf", "document", "archive", "program",
@@ -406,19 +413,31 @@ function statusLine(scan, now) {
   return parts.join(" · ")
 }
 
-// What the bar button shows.
-function barState(scan, now, showCount) {
+// What the bar button shows. turbo is the Turbo picture, or null when
+// Turbo is off.
+function barState(scan, now, showCount, turbo) {
   var files = scan && scan.ok ? scan.files : []
   if (recentDanger(files, now)) return { glyph: GLYPH.shieldAlert, text: "", tone: "urgent" }
+  if (turbo && turboFailed(turbo)) return { glyph: GLYPH.turbo, text: "", tone: "urgent" }
+  if (turbo && turboActive(turbo) > 0) return { glyph: GLYPH.turbo, text: barRate(turbo.speed), tone: "accent" }
   var n = scan && scan.ok ? newCount(files, scan.seenAt) : 0
   if (n > 0) return { glyph: GLYPH.tray, text: showCount ? String(n) : "", tone: "accent" }
   if (scan && scan.ok && scan.partials > 0) return { glyph: GLYPH.tray, text: "", tone: "fg" }
   return { glyph: GLYPH.tray, text: "", tone: "dim" }
 }
 
-function tooltip(scan, now) {
+function tooltip(scan, now, turbo) {
   if (!scan || !scan.ok) return "Downloads\n" + plain(scan && scan.error ? scan.error : "Starting", 120)
   var lines = ["Downloads · " + statusLine(scan, now).toLowerCase()]
+  var running = turbo ? turbo.downloads.filter(function(d) { return d.status === "active" }) : []
+  if (running.length > 0) {
+    lines.push("Turbo · " + rate(turbo.speed))
+    for (var t = 0; t < running.length && t < 3; t++) {
+      var eta = etaText(running[t])
+      lines.push(plain(running[t].name, 40) + " · " + percent(running[t]) + (eta ? " · " + eta : ""))
+    }
+  }
+  if (turbo && turboFailed(turbo)) lines.push("Turbo · a download stopped; open to retry")
   var n = newCount(scan.files, scan.seenAt)
   if (n > 0) lines[0] += " · " + n + " new"
   for (var i = 0; i < scan.files.length && i < 3; i++) {
@@ -500,5 +519,279 @@ function statusJson(scan, now, seenAt) {
     old: scan ? scan.old : { count: 0, bytes: 0, days: 30 },
     newest: newest,
     error: scan && !scan.ok ? scan.error : ""
+  }
+}
+
+// ------------------------------------------------------------------ turbo
+//
+// Big downloads over many connections, through aria2 (bridge/turbo.py
+// watch). The Firefox add-on hands them over; the bridge tunes them.
+
+var ADDON_URL = "https://addons.mozilla.org/firefox/addon/aria2-extension/"
+var INSTALL_COMMAND = "sudo pacman -S aria2"
+var TURBO_UNIT = "auxxed-turbo.service"
+var TURBO_STATUSES = ["active", "waiting", "paused", "error"]
+var TURBO_VERBS = ["pause", "resume", "cancel", "retry", "clear"]
+var TUNE_PHASES = ["warm", "measure", "settled", "off"]
+var GID = /^[0-9a-f]{16}$/
+var MAX_TURBO = 40
+
+function emptyTurbo() {
+  return {
+    ok: false, installed: false, configured: false, enabled: false, running: false, version: "", port: 0,
+    speed: 0, addonSeen: false, hosts: 0, downloads: [], events: [], error: "", notice: ""
+  }
+}
+
+function cleanTune(raw) {
+  if (!raw || typeof raw !== "object" || TUNE_PHASES.indexOf(raw.phase) < 0) return null
+  var tried = []
+  for (var i = 0; raw.tried && i < raw.tried.length && tried.length < 8; i++) {
+    var t = raw.tried[i]
+    if (t && t.length === 2) tried.push([whole(t[0], 64), whole(t[1], 1e13)])
+  }
+  return {
+    phase: raw.phase,
+    level: whole(raw.level, 64),
+    start: whole(raw.start, 64),
+    learned: raw.learned === true,
+    note: plain(raw.note, 120),
+    tried: tried
+  }
+}
+
+function cleanTurboRow(raw) {
+  if (!raw || typeof raw !== "object" || !GID.test(String(raw.gid))) return null
+  return {
+    gid: String(raw.gid),
+    name: plain(raw.name, 200) || "Starting",
+    host: plain(raw.host, 80),
+    status: TURBO_STATUSES.indexOf(raw.status) >= 0 ? raw.status : "waiting",
+    total: whole(raw.total),
+    done: whole(raw.done),
+    speed: whole(raw.speed, 1e12),
+    conns: whole(raw.conns, 64),
+    level: whole(raw.level, 64),
+    torrent: raw.torrent === true,
+    error: plain(raw.error, 200),
+    tune: cleanTune(raw.tune)
+  }
+}
+
+// The watcher's line, checked again on this side of the process boundary.
+function cleanTurbo(msg) {
+  var out = emptyTurbo()
+  if (!msg || typeof msg !== "object" || msg.type !== "turbo") return out
+  out.ok = true
+  out.installed = msg.installed === true
+  out.configured = msg.configured === true
+  out.enabled = msg.enabled === true
+  out.running = msg.running === true
+  out.version = /^[0-9.]{1,20}$/.test(String(msg.version)) ? String(msg.version) : ""
+  out.port = whole(msg.port, 65535)
+  out.speed = whole(msg.speed, 1e12)
+  out.addonSeen = msg.addonSeen === true
+  out.hosts = whole(msg.hosts, 1e6)
+  out.error = plain(msg.error, 200)
+  out.notice = plain(msg.notice, 200)
+  var list = msg.downloads
+  for (var i = 0; list && i < list.length && out.downloads.length < MAX_TURBO; i++) {
+    var d = cleanTurboRow(list[i])
+    if (d) out.downloads.push(d)
+  }
+  var events = msg.events
+  for (var j = 0; events && j < events.length && out.events.length < 10; j++) {
+    var e = events[j]
+    if (e && typeof e === "object" && e.kind === "error")
+      out.events.push({ kind: "error", name: plain(e.name, 200), message: plain(e.message, 200) })
+  }
+  return out
+}
+
+// Where Turbo stands: starting (no word yet), missing (no aria2), setup,
+// stopped (set up, aria2 not answering) or ready.
+function turboStage(t) {
+  if (!t || !t.ok) return "starting"
+  if (!t.installed) return "missing"
+  if (!t.configured) return "setup"
+  if (!t.running) return "stopped"
+  return "ready"
+}
+
+function turboActive(t) {
+  var n = 0
+  for (var i = 0; t && i < t.downloads.length; i++) if (t.downloads[i].status === "active") n++
+  return n
+}
+
+function turboFailed(t) {
+  for (var i = 0; t && i < t.downloads.length; i++) if (t.downloads[i].status === "error") return true
+  return false
+}
+
+function cleanVerb(verb) {
+  return TURBO_VERBS.indexOf(verb) >= 0 ? verb : ""
+}
+
+function rate(n) {
+  return bytes(n) + "/s"
+}
+
+// The short form for the bar: "640 KB/s", "8.4 MB/s", "54 MB/s", "1.2 GB/s".
+function barRate(n) {
+  var v = Number(n)
+  if (!isFinite(v) || v <= 0) return ""
+  if (v < 1e6) return Math.max(1, Math.round(v / 1e3)) + " KB/s"
+  if (v < 1e7) return (v / 1e6).toFixed(1) + " MB/s"
+  if (v < 999.5e6) return Math.round(v / 1e6) + " MB/s"
+  return (v / 1e9).toFixed(1) + " GB/s"
+}
+
+// "45s", "4m 05s", "38m", "1h 12m".
+function duration(seconds) {
+  var s = Math.max(0, Math.round(Number(seconds) || 0))
+  if (s < 60) return s + "s"
+  var m = Math.floor(s / 60)
+  if (m < 10) return m + "m " + (s % 60 < 10 ? "0" : "") + (s % 60) + "s"
+  if (m < 60) return m + "m"
+  var h = Math.floor(m / 60)
+  return h + "h" + (m % 60 ? " " + (m % 60) + "m" : "")
+}
+
+function progress(d) {
+  return d && d.total > 0 ? Math.min(1, d.done / d.total) : 0
+}
+
+function percent(d) {
+  var p = progress(d) * 100
+  return (p > 0 && p < 10 ? p.toFixed(1) : Math.floor(p)) + "%"
+}
+
+function etaText(d) {
+  if (!d || d.status !== "active" || d.speed <= 0 || d.total <= 0 || d.done >= d.total) return ""
+  return duration((d.total - d.done) / d.speed) + " left"
+}
+
+// The line under a Turbo download's name.
+function turboDetail(d) {
+  if (!d) return ""
+  if (d.status === "error") return "Stopped" + (d.error ? ": " + d.error : "") + (d.host ? " · " + d.host : "")
+  var parts = []
+  parts.push(d.total > 0 ? bytes(d.done) + " of " + bytes(d.total) : bytes(d.done))
+  if (d.status === "active") {
+    var eta = etaText(d)
+    if (eta) parts.push(eta)
+    if (d.conns > 0) parts.push(d.conns + (d.conns === 1 ? " connection" : " connections"))
+  } else parts.push(d.status === "paused" ? "Paused" : "Queued")
+  if (d.host) parts.push(d.host)
+  return parts.join(" · ")
+}
+
+// What the row shows on the right: its speed, or how far it got.
+function turboRight(d) {
+  if (!d) return ""
+  if (d.status === "active") return rate(d.speed)
+  if (d.status === "error") return "Failed"
+  return percent(d)
+}
+
+// What the tuner is doing, in words.
+function tuneText(d) {
+  var t = d ? d.tune : null
+  if (!t || d.status !== "active" && t.phase !== "settled") return ""
+  if (t.phase === "off") return t.note && t.note !== "small" ? "Not tuned: " + t.note : ""
+  var tried = []
+  for (var i = 0; i < t.tried.length; i++) tried.push(t.tried[i][0] + " → " + rate(t.tried[i][1]))
+  var trail = tried.length ? " · " + tried.join(", ") : ""
+  if (t.phase === "settled")
+    return "Settled on " + t.level + " connections" + (t.learned ? ", starting from what this site liked last time" : "") + trail
+  if (t.note) return "Tuning waits: " + t.note
+  return "Trying " + t.level + " connections" + trail
+}
+
+// The caps line beside TURBO.
+function turboLine(t) {
+  var stage = turboStage(t)
+  if (stage === "starting") return "Starting"
+  if (stage === "missing") return "Needs aria2"
+  if (stage === "setup") return "Not set up"
+  if (stage === "stopped") return "aria2 stopped"
+  var n = turboActive(t)
+  if (n > 0) return rate(t.speed) + (n > 1 ? " · " + n + " running" : "")
+  var count = { error: 0, paused: 0, waiting: 0 }
+  for (var i = 0; i < t.downloads.length; i++) count[t.downloads[i].status]++
+  var parts = []
+  if (count.error) parts.push(count.error + " failed")
+  if (count.paused) parts.push(count.paused + " paused")
+  if (count.waiting) parts.push(count.waiting + " queued")
+  if (parts.length) return parts.join(" · ")
+  return "Ready" + (t.hosts > 0 ? " · " + t.hosts + (t.hosts === 1 ? " site" : " sites") + " learned" : "")
+}
+
+// The card for a Turbo that cannot run yet: what is wrong and the way on.
+function turboCard(t) {
+  var stage = turboStage(t)
+  if (stage === "missing") return {
+    title: "Turbo needs aria2",
+    body: "Turbo hands big downloads to aria2, which pulls one file over up to 16 connections and learns "
+      + "the best count for each site. Install it in a terminal: " + INSTALL_COMMAND
+  }
+  if (stage === "setup") return {
+    title: "Turbo is ready to set up",
+    body: "This writes aria2's config with a private secret and starts it as a user service, "
+      + TURBO_UNIT + ", listening on 127.0.0.1 only."
+  }
+  if (stage === "stopped") return {
+    title: "aria2 is not running",
+    body: (t.error && t.error !== "aria2 is not running" ? t.error + ". " : "")
+      + "While it is down, the Firefox add-on cancels the downloads it cannot hand over. "
+      + "Start it, or turn off Capture downloads in the add-on."
+  }
+  return null
+}
+
+// How to connect Firefox, one step per line.
+function addonSteps(port) {
+  return [
+    "Install Aria2 Integration, by baptistecdr, from Firefox Add-ons.",
+    "In its settings add a server: host 127.0.0.1, port " + (whole(port, 65535) || 6800)
+      + ", path /jsonrpc, and paste the secret.",
+    "Turn on Capture downloads, set the minimum file size to 100 MB, and exclude .torrent files "
+      + "so torrents stay with qBittorrent.",
+    "Let it access your data for all websites when it asks: that is how the download's cookies reach aria2."
+  ]
+}
+
+// The notification for a Turbo download that stopped. The add-on already
+// took it from Firefox, so it would be lost without a word.
+function turboNotice(e) {
+  if (!e) return null
+  return {
+    headline: noticeText("Turbo download stopped: " + e.name, 120),
+    body: noticeText((e.message ? e.message + ". " : "") + "Open Downloads to retry it.", 240),
+    urgency: "critical",
+    glyph: GLYPH.turbo
+  }
+}
+
+// What `turbo` says over IPC.
+function turboJson(t) {
+  var rows = []
+  for (var i = 0; t && i < t.downloads.length; i++) {
+    var d = t.downloads[i]
+    rows.push({
+      name: d.name, host: d.host, status: d.status, total: d.total, done: d.done, speed: d.speed,
+      connections: d.conns, tune: d.tune ? { phase: d.tune.phase, connections: d.tune.level, tried: d.tune.tried } : null,
+      error: d.error
+    })
+  }
+  return {
+    stage: turboStage(t),
+    running: !!(t && t.running),
+    version: t ? t.version : "",
+    speed: t ? t.speed : 0,
+    sitesLearned: t ? t.hosts : 0,
+    downloads: rows,
+    error: t ? t.error : ""
   }
 }

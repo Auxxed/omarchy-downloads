@@ -55,6 +55,7 @@ Panel {
     return d >= 1 && d <= 3650 ? d : 30
   }
   readonly property string filter: D.cleanFilter(setting("filter", "all"))
+  readonly property bool turboOn: setting("turbo", true) !== false
 
   function persist(values) {
     var entry = { id: moduleName }
@@ -71,10 +72,12 @@ Panel {
     if (!leader || !service) return
     service.folderSetting = folderSetting
     service.oldDays = oldDays
+    service.turboOn = turboOn
     service.configured = true
   }
 
   onLeaderChanged: pushSettings()
+  onTurboOnChanged: pushSettings()
   onFolderSettingChanged: pushSettings()
   onOldDaysChanged: pushSettings()
 
@@ -89,15 +92,45 @@ Panel {
   property double openedSeenAt: 0
   readonly property double seenAt: opened ? openedSeenAt : scan.seenAt
 
-  readonly property var look: D.barState(scan, now, showCount)
+  readonly property var look: D.barState(scan, now, showCount, turboOn ? turbo : null)
   readonly property string barText: look.glyph + (look.text !== "" ? " " + look.text : "")
-  readonly property string tooltip: ready ? D.tooltip(scan, now) : "Downloads"
+  readonly property string tooltip: ready ? D.tooltip(scan, now, turboOn ? turbo : null) : "Downloads"
   readonly property string statusLine: !ready ? "Starting" : D.statusLine(scan, now)
 
   readonly property var rows: D.filterRows(scan.files, filter, seenAt, now, oldDays)
   readonly property int dangerCount: D.countVerdict(scan.files, "danger")
   readonly property int lookCount: D.countVerdict(scan.files, "look")
   readonly property var newest: scan.files.length > 0 ? scan.files[0] : null
+
+  // Turbo: big downloads through aria2, from the service's second watcher.
+  readonly property var turbo: service && service.turbo ? service.turbo : D.emptyTurbo()
+  readonly property string turboStage: D.turboStage(turbo)
+  readonly property var turboRows: turboOn ? turbo.downloads : []
+  readonly property var turboCard: D.turboCard(turbo)
+  readonly property bool turboBusy: service ? service.turboBusy === true : false
+  // The Firefox steps stay open until the add-on has sent something, unless
+  // you fold them yourself.
+  property var turboHelpChoice: null
+  readonly property bool turboHelpOpen: turboHelpChoice === null ? !turbo.addonSeen : turboHelpChoice === true
+
+  // Rows keyed by gid, so a download's row survives the watcher's updates
+  // (one a second while it runs) and a click is never lost to a rebuild.
+  ListModel { id: turboModel }
+
+  function syncTurboModel() {
+    var list = turboRows
+    var same = list.length === turboModel.count
+    for (var i = 0; same && i < list.length; i++) if (turboModel.get(i).gid !== list[i].gid) same = false
+    if (same) return
+    turboModel.clear()
+    for (var j = 0; j < list.length; j++) turboModel.append({ gid: list[j].gid })
+  }
+  onTurboRowsChanged: syncTurboModel()
+
+  function turboRow(gid) {
+    for (var i = 0; i < turboRows.length; i++) if (turboRows[i].gid === gid) return turboRows[i]
+    return null
+  }
 
   // The row whose safety sheet is open, by path.
   property string expandedPath: ""
@@ -202,6 +235,39 @@ Panel {
     service.trashFile(f.path)
   }
 
+  property string turboArmed: ""
+  Timer {
+    id: turboArmTimer
+    interval: 4000
+    onTriggered: root.turboArmed = ""
+  }
+
+  function turboDo(verb, d) {
+    if (!service || !d) return
+    if (!service.turboCommand(verb, d.gid)) say("Turbo is not answering")
+  }
+
+  // Cancel deletes the unfinished file, so it takes two presses.
+  function cancelTurbo(d) {
+    if (!d) return
+    if (turboArmed !== d.gid) {
+      turboArmed = d.gid
+      turboArmTimer.restart()
+      return
+    }
+    turboArmed = ""
+    turboDo("cancel", d)
+  }
+
+  function copyInstall() {
+    Quickshell.execDetached(["/usr/bin/wl-copy", "--", D.INSTALL_COMMAND])
+    say("Copied: " + D.INSTALL_COMMAND)
+  }
+
+  function openAddon() {
+    Quickshell.execDetached(["/usr/bin/xdg-open", D.ADDON_URL])
+  }
+
   function setFilter(value) {
     var f = D.cleanFilter(value)
     if (f !== filter) persist({ filter: f })
@@ -284,6 +350,7 @@ Panel {
       keyboardNav = false
       cursorIndex = -1
       trashArmed = ""
+      turboArmed = ""
       if (panelFlick) panelFlick.contentY = 0
       Qt.callLater(function() { keyCatcher.forceActiveFocus() })
     } else {
@@ -306,6 +373,11 @@ Panel {
       if (!root.leader || !root.notifyDone || !rows || rows.length === 0) return
       root.sendNotice(D.arrivalNotice(rows))
     }
+    // The add-on already took it from Firefox: a failure is said even with
+    // finish notifications off.
+    function onTurboFailed(e) {
+      if (root.leader) root.sendNotice(D.turboNotice(e))
+    }
     function onFinished(ok, what, message) {
       if (root.opened) root.say(message)
       if (ok && root.expandedPath !== "" && !root.service.listed(root.expandedPath)) root.expandedPath = ""
@@ -324,6 +396,10 @@ Panel {
       function toggle(): void { if (!root.viaShell("toggle")) root.toggle() }
       function status(): string {
         return JSON.stringify(D.statusJson(root.scan, Date.now(), root.scan.seenAt))
+      }
+      // Turbo's downloads and what the tuner is doing. Read only.
+      function turbo(): string {
+        return JSON.stringify(D.turboJson(root.service ? root.service.turbo : null))
       }
       // The verdict for one path in the download folder. The bridge
       // resolves symlinks and refuses anything outside the folder. A path
@@ -592,6 +668,201 @@ Panel {
             }
           }
 
+          // ------------------------------------------------ turbo
+          Column {
+            id: turboSection
+            visible: root.ready && root.turboOn && root.turboStage !== "starting"
+            width: parent.width
+            spacing: Style.space(10)
+
+            Item {
+              width: parent.width
+              implicitHeight: turboHeader.implicitHeight
+
+              PanelSectionHeader {
+                id: turboHeader
+                text: "TURBO"
+                foreground: root.fg
+                fontFamily: root.fontFamily
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                anchors.right: turboChevron.visible ? turboChevron.left : parent.right
+                anchors.rightMargin: turboChevron.visible ? Style.space(8) : 0
+                anchors.verticalCenter: parent.verticalCenter
+                width: Math.min(implicitWidth, Math.max(0, parent.width - Style.space(110)))
+                horizontalAlignment: Text.AlignRight
+                elide: Text.ElideRight
+                text: D.turboLine(root.turbo).toUpperCase()
+                color: root.turboStage === "stopped" || D.turboFailed(root.turbo) ? root.urgent
+                  : (D.turboActive(root.turbo) > 0 ? Color.accent : root.dim)
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
+                font.letterSpacing: 1.1
+              }
+
+              Text {
+                id: turboChevron
+                textFormat: Text.PlainText
+                visible: root.turboStage === "ready"
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                text: root.turboHelpOpen ? D.GLYPH.up : D.GLYPH.down
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.icon
+              }
+
+              MouseArea {
+                anchors.fill: parent
+                enabled: root.turboStage === "ready"
+                cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                onClicked: root.turboHelpChoice = !root.turboHelpOpen
+              }
+            }
+
+            // Not ready yet: what is missing and the way on.
+            Rectangle {
+              visible: root.turboCard !== null
+              width: parent.width
+              height: turboCardColumn.implicitHeight + Style.space(24)
+              radius: Style.cornerRadius
+              color: "transparent"
+              border.width: 1
+              border.color: root.turboStage === "stopped" ? root.urgent : root.faint
+
+              Column {
+                id: turboCardColumn
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.margins: Style.space(12)
+                spacing: Style.space(8)
+
+                Text {
+                  textFormat: Text.PlainText
+                  width: parent.width
+                  wrapMode: Text.WordWrap
+                  text: root.turboCard ? root.turboCard.title : ""
+                  color: root.turboStage === "stopped" ? root.urgent : root.fg
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.body
+                }
+
+                Text {
+                  textFormat: Text.PlainText
+                  width: parent.width
+                  wrapMode: Text.WordWrap
+                  text: root.turboCard ? root.turboCard.body : ""
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+
+                Flow {
+                  width: parent.width
+                  spacing: Style.space(6)
+
+                  ActionButton {
+                    visible: root.turboStage === "missing"
+                    text: "Copy command"
+                    iconText: D.GLYPH.copy
+                    tooltipText: "Copy " + D.INSTALL_COMMAND + " to paste into a terminal"
+                    onClicked: root.copyInstall()
+                  }
+                  ActionButton {
+                    visible: root.turboStage === "setup"
+                    text: root.turboBusy ? "Setting up" : "Set up Turbo"
+                    iconText: D.GLYPH.turbo
+                    enabled: !root.turboBusy
+                    tooltipText: "Write aria2's config and start " + D.TURBO_UNIT
+                    onClicked: if (root.service) root.service.setupTurbo()
+                  }
+                  ActionButton {
+                    visible: root.turboStage === "stopped"
+                    text: root.turboBusy ? "Starting" : "Start aria2"
+                    iconText: D.GLYPH.play
+                    enabled: !root.turboBusy
+                    tooltipText: "systemctl --user enable --now " + D.TURBO_UNIT
+                    onClicked: if (root.service) root.service.startTurbo()
+                  }
+                }
+              }
+            }
+
+            // Connecting Firefox, once.
+            Column {
+              visible: root.turboStage === "ready" && root.turboHelpOpen
+              width: parent.width
+              spacing: Style.space(6)
+
+              Text {
+                textFormat: Text.PlainText
+                width: parent.width
+                wrapMode: Text.WordWrap
+                text: "Connect Firefox once. After that, files of 100 MB or more go to aria2 and smaller ones stay in Firefox."
+                color: root.fg
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+              }
+
+              Repeater {
+                model: D.addonSteps(root.turbo.port)
+                Text {
+                  required property var modelData
+                  required property int index
+                  textFormat: Text.PlainText
+                  width: parent.width
+                  wrapMode: Text.WordWrap
+                  text: (index + 1) + ". " + modelData
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+              }
+
+              Flow {
+                width: parent.width
+                spacing: Style.space(6)
+
+                ActionButton {
+                  text: "Get the add-on"
+                  iconText: D.GLYPH.addon
+                  tooltipText: "Open Aria2 Integration on Firefox Add-ons"
+                  onClicked: root.openAddon()
+                }
+                ActionButton {
+                  text: "Copy secret"
+                  iconText: D.GLYPH.key
+                  tooltipText: "Copy aria2's secret for the add-on's server settings"
+                  onClicked: if (root.service) root.service.copySecret()
+                }
+              }
+            }
+
+            Column {
+              visible: root.turboRows.length > 0
+              width: parent.width
+              spacing: Style.space(12)
+
+              Repeater {
+                model: turboModel
+                TurboRow {
+                  required property string gid
+                  width: parent.width
+                  d: root.turboRow(gid)
+                }
+              }
+            }
+          }
+
+          PanelSeparator {
+            visible: turboSection.visible
+            foreground: root.fg
+          }
+
           // ----------------------------------------------- overview
           Grid {
             id: stats
@@ -778,6 +1049,13 @@ Panel {
                 description: "One notification per download, with its verdict. Torrents are left to the qBittorrent plugin."
                 checked: root.notifyDone
                 onClicked: root.persist({ notify: !root.notifyDone })
+              }
+
+              OptionToggle {
+                label: "Turbo downloads"
+                description: "Big downloads through aria2, over many connections. Off hides Turbo here; aria2 keeps running until you stop " + D.TURBO_UNIT + "."
+                checked: root.turboOn
+                onClicked: root.persist({ turbo: !root.turboOn })
               }
 
               OptionToggle {
@@ -992,6 +1270,127 @@ Panel {
     iconSize: Style.font.bodySmall
     horizontalPadding: Style.space(8)
     verticalPadding: Style.space(4)
+  }
+
+  // One Turbo download: name and speed, progress, the detail line, what the
+  // tuner is doing, and its buttons.
+  component TurboRow: Item {
+    id: tr
+    property var d: null
+    readonly property bool armed: !!d && root.turboArmed === d.gid
+    readonly property string status: d ? d.status : ""
+    readonly property string tune: D.tuneText(d)
+    readonly property color tone: status === "error" ? root.urgent : (status === "active" ? Color.accent : root.dim)
+
+    implicitHeight: trColumn.implicitHeight
+
+    Column {
+      id: trColumn
+      width: parent.width
+      spacing: Style.space(4)
+
+      Item {
+        width: parent.width
+        implicitHeight: Math.max(trName.implicitHeight, trRight.implicitHeight)
+
+        Text {
+          id: trName
+          textFormat: Text.PlainText
+          anchors.left: parent.left
+          anchors.right: trRight.left
+          anchors.rightMargin: Style.space(10)
+          anchors.verticalCenter: parent.verticalCenter
+          elide: Text.ElideMiddle
+          text: tr.d ? tr.d.name : ""
+          color: tr.status === "error" ? root.urgent : root.fg
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.body
+        }
+
+        Text {
+          id: trRight
+          textFormat: Text.PlainText
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          text: D.turboRight(tr.d)
+          color: tr.tone
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.bodySmall
+          font.bold: tr.status === "active"
+        }
+      }
+
+      Rectangle {
+        width: parent.width
+        height: Style.space(4)
+        radius: height / 2
+        color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.12)
+
+        Rectangle {
+          width: parent.width * D.progress(tr.d)
+          height: parent.height
+          radius: height / 2
+          color: tr.tone
+          Behavior on width { NumberAnimation { duration: 400 } }
+        }
+      }
+
+      Text {
+        textFormat: Text.PlainText
+        width: parent.width
+        wrapMode: Text.WordWrap
+        text: D.turboDetail(tr.d)
+        color: tr.status === "error" ? root.urgent : root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+      }
+
+      Text {
+        textFormat: Text.PlainText
+        visible: tr.tune !== ""
+        width: parent.width
+        wrapMode: Text.WordWrap
+        text: tr.tune
+        color: root.faint
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+      }
+
+      Flow {
+        width: parent.width
+        spacing: Style.space(6)
+
+        ActionButton {
+          visible: tr.status === "active" || tr.status === "waiting"
+          text: "Pause"
+          iconText: D.GLYPH.pause
+          tooltipText: "Pause it; aria2 keeps what it has"
+          onClicked: root.turboDo("pause", tr.d)
+        }
+        ActionButton {
+          visible: tr.status === "paused"
+          text: "Resume"
+          iconText: D.GLYPH.play
+          tooltipText: "Carry on where it stopped"
+          onClicked: root.turboDo("resume", tr.d)
+        }
+        ActionButton {
+          visible: tr.status === "error"
+          text: "Retry"
+          iconText: D.GLYPH.retry
+          tooltipText: "Start it again with the same link and cookies, keeping what it has"
+          onClicked: root.turboDo("retry", tr.d)
+        }
+        ActionButton {
+          text: tr.armed ? "Really cancel" : "Cancel"
+          iconText: D.GLYPH.cancel
+          foreground: tr.armed ? root.urgent : root.fg
+          tooltipText: tr.armed ? "Click again to stop it and delete the unfinished file"
+            : "Stop it and delete the unfinished file; press twice"
+          onClicked: root.cancelTurbo(tr.d)
+        }
+      }
+    }
   }
 
   component FileRow: CursorSurface {

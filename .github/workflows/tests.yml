@@ -33,6 +33,9 @@ jobs:
       - name: Bridge
         run: python -I tests/test_bridge.py -v
 
+      - name: Turbo
+        run: python -I tests/test_turbo.py -v
+
       - name: Hardening
         run: python -I tests/test_hardening.py -v
 

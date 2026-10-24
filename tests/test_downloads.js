@@ -293,4 +293,152 @@ test("icons by type", () => {
   assert.strictEqual(D.iconFor(file({ group: "nonsense" })), D.GLYPH.file)
 })
 
+// ------------------------------------------------------------------ turbo
+
+const GID = "2089b05ecca3d829"
+
+function trow(over) {
+  return Object.assign({
+    gid: GID, name: "game.rar", host: "files.example.net", status: "active", total: 70e9, done: 14e9,
+    speed: 52e6, conns: 12, level: 12, torrent: false, error: "", tune: null
+  }, over || {})
+}
+
+function turbo(rows, over) {
+  return D.cleanTurbo(Object.assign({
+    type: "turbo", installed: true, configured: true, enabled: true, running: true, version: "1.37.0", port: 6800,
+    speed: 52e6, addonSeen: true, hosts: 2, downloads: rows || [], events: [], error: "", notice: ""
+  }, over || {}))
+}
+
+test("turbo lines are checked again", () => {
+  const t = turbo([trow(), trow({ gid: "nope" }), trow({ gid: "d270c8a0b4e7f6a1", status: "frozen", name: "a\u202eb<i>" }),
+    trow({ gid: "00000000000000aa", tune: { phase: "measure", level: 99, start: 8, learned: 1, note: "x", tried: [[8, 3e7], [1]] } })],
+    { version: "1.37; rm", port: 99999999, events: [{ kind: "error", name: "x.iso", message: "reset" }, { kind: "boom" }] })
+  assert.strictEqual(t.ok, true)
+  assert.strictEqual(t.downloads.length, 3)
+  assert.strictEqual(t.downloads[1].status, "waiting")
+  assert.strictEqual(t.downloads[1].name, "abi")
+  assert.strictEqual(t.downloads[2].tune.level, 0)
+  assert.strictEqual(t.downloads[2].tune.learned, false)
+  assert.deepStrictEqual(t.downloads[2].tune.tried, [[8, 3e7]])
+  assert.strictEqual(t.version, "")
+  assert.strictEqual(t.port, 0)
+  assert.deepStrictEqual(t.events, [{ kind: "error", name: "x.iso", message: "reset" }])
+  assert.strictEqual(D.cleanTurbo({ type: "scan" }).ok, false)
+  assert.strictEqual(D.cleanTurbo(null).ok, false)
+})
+
+test("turbo stages", () => {
+  assert.strictEqual(D.turboStage(D.emptyTurbo()), "starting")
+  assert.strictEqual(D.turboStage(turbo([], { installed: false })), "missing")
+  assert.strictEqual(D.turboStage(turbo([], { configured: false })), "setup")
+  assert.strictEqual(D.turboStage(turbo([], { running: false })), "stopped")
+  assert.strictEqual(D.turboStage(turbo([])), "ready")
+  assert.strictEqual(D.turboCard(turbo([])), null)
+  assert.ok(D.turboCard(turbo([], { installed: false })).body.indexOf("sudo pacman -S aria2") >= 0)
+  assert.ok(D.turboCard(turbo([], { running: false, error: "aria2 is not running" })).body.indexOf("aria2 is not running.") < 0)
+  assert.ok(D.turboCard(turbo([], { running: false, error: "Unauthorized" })).body.indexOf("Unauthorized. ") === 0)
+})
+
+test("rates and durations", () => {
+  assert.strictEqual(D.rate(52e6), "52.0 MB/s")
+  assert.strictEqual(D.barRate(0), "")
+  assert.strictEqual(D.barRate(640e3), "640 KB/s")
+  assert.strictEqual(D.barRate(8.44e6), "8.4 MB/s")
+  assert.strictEqual(D.barRate(54.4e6), "54 MB/s")
+  assert.strictEqual(D.barRate(999.7e6), "1.0 GB/s")
+  assert.strictEqual(D.barRate(1.24e9), "1.2 GB/s")
+  assert.strictEqual(D.duration(45), "45s")
+  assert.strictEqual(D.duration(245), "4m 05s")
+  assert.strictEqual(D.duration(38 * 60 + 12), "38m")
+  assert.strictEqual(D.duration(72 * 60), "1h 12m")
+  assert.strictEqual(D.duration(120 * 60), "2h")
+})
+
+test("turbo row wording", () => {
+  const d = D.cleanTurboRow(trow())
+  assert.strictEqual(D.percent(d), "20%")
+  assert.strictEqual(D.percent(D.cleanTurboRow(trow({ done: 3.5e9 }))), "5.0%")
+  assert.strictEqual(D.etaText(d), "17m left")
+  assert.strictEqual(D.turboDetail(d), "14.0 GB of 70.0 GB · 17m left · 12 connections · files.example.net")
+  assert.strictEqual(D.turboRight(d), "52.0 MB/s")
+  const paused = D.cleanTurboRow(trow({ status: "paused", speed: 0 }))
+  assert.strictEqual(D.turboDetail(paused), "14.0 GB of 70.0 GB · Paused · files.example.net")
+  assert.strictEqual(D.turboRight(paused), "20%")
+  assert.strictEqual(D.etaText(paused), "")
+  const failed = D.cleanTurboRow(trow({ status: "error", error: "Connection reset" }))
+  assert.strictEqual(D.turboDetail(failed), "Stopped: Connection reset · files.example.net")
+  assert.strictEqual(D.turboRight(failed), "Failed")
+})
+
+test("what the tuner is doing", () => {
+  const at = (tune, over) => D.tuneText(D.cleanTurboRow(trow(Object.assign({ tune: tune }, over || {}))))
+  assert.strictEqual(at(null), "")
+  assert.strictEqual(at({ phase: "warm", level: 8, start: 8, learned: false, note: "", tried: [] }), "Trying 8 connections")
+  assert.strictEqual(at({ phase: "measure", level: 12, start: 8, learned: false, note: "", tried: [[8, 31e6]] }),
+    "Trying 12 connections · 8 → 31.0 MB/s")
+  assert.strictEqual(at({ phase: "settled", level: 12, start: 8, learned: false, note: "", tried: [[8, 31e6], [12, 40e6], [16, 44e6]] }),
+    "Settled on 12 connections · 8 → 31.0 MB/s, 12 → 40.0 MB/s, 16 → 44.0 MB/s")
+  assert.ok(at({ phase: "settled", level: 12, start: 12, learned: true, note: "", tried: [] }).indexOf("last time") > 0)
+  assert.strictEqual(at({ phase: "warm", level: 8, start: 8, learned: false, note: "waiting to run alone", tried: [] }),
+    "Tuning waits: waiting to run alone")
+  assert.strictEqual(at({ phase: "off", level: 8, start: 8, learned: false, note: "small", tried: [] }), "")
+  assert.strictEqual(at({ phase: "off", level: 8, start: 8, learned: false, note: "not over HTTP", tried: [] }), "Not tuned: not over HTTP")
+  assert.strictEqual(at({ phase: "measure", level: 8, start: 8, learned: false, note: "", tried: [] }, { status: "paused" }), "")
+})
+
+test("turbo line", () => {
+  assert.strictEqual(D.turboLine(D.emptyTurbo()), "Starting")
+  assert.strictEqual(D.turboLine(turbo([], { installed: false })), "Needs aria2")
+  assert.strictEqual(D.turboLine(turbo([], { running: false })), "aria2 stopped")
+  assert.strictEqual(D.turboLine(turbo([])), "Ready · 2 sites learned")
+  assert.strictEqual(D.turboLine(turbo([], { hosts: 0 })), "Ready")
+  assert.strictEqual(D.turboLine(turbo([trow(), trow({ gid: "d270c8a0b4e7f6a1" })])), "52.0 MB/s · 2 running")
+  assert.strictEqual(D.turboLine(turbo([trow({ status: "error" }), trow({ gid: "d270c8a0b4e7f6a1", status: "paused" })])),
+    "1 failed · 1 paused")
+})
+
+test("the bar shows turbo speed, failures loud, danger first", () => {
+  const files = scan([file({ arrived: NOW - 2 * HOUR })])
+  const fast = D.barState(files, NOW, true, turbo([trow()]))
+  assert.strictEqual(fast.glyph, D.GLYPH.turbo)
+  assert.strictEqual(fast.text, "52 MB/s")
+  assert.strictEqual(fast.tone, "accent")
+  assert.strictEqual(D.barState(files, NOW, true, turbo([trow({ status: "error" })])).tone, "urgent")
+  assert.strictEqual(D.barState(files, NOW, true, turbo([trow({ status: "paused" })])).glyph, D.GLYPH.tray)
+  assert.strictEqual(D.barState(files, NOW, true, null).tone, "dim")
+  const danger = scan([file({ verdict: "danger", arrived: NOW - HOUR })])
+  assert.strictEqual(D.barState(danger, NOW, true, turbo([trow()])).glyph, D.GLYPH.shieldAlert)
+})
+
+test("tooltip lists running turbo downloads", () => {
+  const tip = D.tooltip(scan([file()]), NOW, turbo([trow()]))
+  assert.ok(tip.indexOf("Turbo · 52.0 MB/s") >= 0)
+  assert.ok(tip.indexOf("game.rar · 20% · 17m left") >= 0)
+  assert.ok(D.tooltip(scan([file()]), NOW, turbo([trow({ status: "error" })])).indexOf("open to retry") >= 0)
+  assert.strictEqual(D.tooltip(scan([file()]), NOW).indexOf("Turbo"), -1)
+})
+
+test("turbo failure notice and IPC", () => {
+  const n = D.turboNotice({ kind: "error", name: "--exec game.rar", message: "Connection reset" })
+  assert.strictEqual(n.headline, "Turbo download stopped: --exec game.rar")
+  assert.strictEqual(n.body, "Connection reset. Open Downloads to retry it.")
+  assert.strictEqual(n.urgency, "critical")
+  assert.strictEqual(D.turboNotice({ name: "-g x", message: "" }).headline.indexOf("Turbo"), 0)
+  const j = D.turboJson(turbo([trow({ tune: { phase: "settled", level: 12, start: 8, learned: false, note: "", tried: [[8, 1], [12, 2]] } })]))
+  assert.strictEqual(j.stage, "ready")
+  assert.strictEqual(j.sitesLearned, 2)
+  assert.deepStrictEqual(j.downloads[0].tune, { phase: "settled", connections: 12, tried: [[8, 1], [12, 2]] })
+  assert.strictEqual(JSON.stringify(j).indexOf("gid"), -1)
+})
+
+test("turbo verbs and add-on steps", () => {
+  assert.strictEqual(D.cleanVerb("pause"), "pause")
+  assert.strictEqual(D.cleanVerb("rm"), "")
+  assert.ok(D.addonSteps(6811)[1].indexOf("port 6811") > 0)
+  assert.ok(D.addonSteps(0)[1].indexOf("port 6800") > 0)
+  assert.ok(/^https:\/\/addons\.mozilla\.org\//.test(D.ADDON_URL))
+})
+
 console.log(passed + " tests passed")

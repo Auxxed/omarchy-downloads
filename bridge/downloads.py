@@ -1222,11 +1222,15 @@ def scan(folder, old_days, cache, torrents, keys=None):
 
     files = []
     for name, st in rows:
+        # aria2's control file: never a download of its own.
+        if name.endswith(".aria2"):
+            continue
         if is_partial(name):
             partials += 1
             continue
-        # Firefox keeps an empty placeholder beside NAME.part until it is done.
-        if any((name + suffix) in names for suffix in (".part", ".crdownload", ".download")):
+        # Firefox keeps an empty placeholder beside NAME.part until it is done;
+        # aria2 writes NAME itself and keeps NAME.aria2 beside it until then.
+        if any((name + suffix) in names for suffix in (".part", ".crdownload", ".download", ".aria2")):
             partials += 1
             continue
         t = torrents.get(name)

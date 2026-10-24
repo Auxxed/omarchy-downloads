@@ -29,6 +29,25 @@ Every file gets **Safe-looking**, **Look first** or **Danger**, with its reasons
 
 In shell scripts, the command rules (`sudo`, `eval`, `chmod`, …) look only at the code: words inside quotes, comments and here-documents don't count, so an installer that prints "don't run this with sudo" isn't flagged for sudo. The origin host is shown but not rated: there is no network access.
 
+## Turbo
+
+Some sites send one connection at a fixed pace no matter how fast your line is. Turbo hands big Firefox downloads to [aria2](https://aria2.github.io/), which pulls one file over several connections at once, and tunes how many per site:
+
+- A download of 256 MB or more starts at the count this site settled on last time, or 8.
+- Every 15 seconds it measures, then tries one step more (2, 4, 8, 12, 16). It keeps climbing only while a step is at least 15 % faster. If the first step up does not pay, it also tries one step down.
+- It settles on the fewest connections within 10 % of the best rate, and remembers that for the site.
+- It only measures while a download runs alone, so two downloads never skew each other.
+
+The bar shows Turbo's total speed while something runs; the panel's TURBO section shows each download with its progress, time left, connections and what the tuner tried. Pause, resume, retry (same link and cookies, carrying on from what it has) and cancel (deletes the unfinished file; press twice) are on each row. A download that fails always notifies, even with finish notifications off, because the add-on already took it away from Firefox.
+
+**Setting it up**
+
+1. `sudo pacman -S aria2`
+2. In the panel, **Set up Turbo**. It writes aria2's config with a random secret and starts `auxxed-turbo.service` (a systemd user unit) listening on 127.0.0.1 only.
+3. In Firefox, install [Aria2 Integration](https://addons.mozilla.org/firefox/addon/aria2-extension/) by baptistecdr. Add a server: host `127.0.0.1`, port `6800`, path `/jsonrpc`, and the secret (**Copy secret** in the panel). Turn on *Capture downloads*, set the minimum file size to 100 MB, exclude `.torrent` files so torrents stay with qBittorrent, and let it access all websites when it asks (that is how the download's cookies reach aria2).
+
+The add-on cancels Firefox's copy before handing a download over, so keep aria2 running while capture is on; the panel turns red and offers **Start aria2** if it is not. aria2 sends Firefox's own User-Agent (read from the installed Firefox), finished files carry the same `user.xdg.origin.url` and `user.xdg.referrer.url` tags Firefox leaves, and an unfinished aria2 file (the one with `NAME.aria2` beside it) counts as downloading, never as a file to check.
+
 ## Why it beats the originals
 
 `jankeesvw.downloads` lists recent downloads with drag-out; `bylund.ledge` is a drop zone you can drag back out of. This keeps the list and the drag-out, and adds:
@@ -65,9 +84,10 @@ In shell scripts, the command rules (`sudo`, `eval`, `chmod`, …) look only at 
 omarchy-shell downloads open | close | toggle
 omarchy-shell downloads status          # JSON: items, new, look/danger counts, downloading, old, newest five
 omarchy-shell downloads check <path>    # JSON: the verdict with reasons and lines
+omarchy-shell downloads turbo           # JSON: Turbo's stage, speed, sites learned, each download and its tuning
 ```
 
-`check` takes an absolute path to a file or folder inside the download folder; the bridge resolves symlinks and refuses anything outside. The first call for a path not checked in the last minute starts the check and answers `{"pending": true}`; ask again a moment later. IPC never moves, trashes or opens anything.
+`check` takes an absolute path to a file or folder inside the download folder; the bridge resolves symlinks and refuses anything outside. The first call for a path not checked in the last minute starts the check and answers `{"pending": true}`; ask again a moment later. IPC never moves, trashes, opens, pauses or cancels anything.
 
 ## Settings
 
@@ -76,6 +96,7 @@ In the panel under Settings, saved with the bar entry in `shell.json`:
 | Key | Default | |
 | --- | --- | --- |
 | `notify` | `true` | A notification per finished download |
+| `turbo` | `true` | The Turbo section and the speed in the bar; aria2 keeps running until you stop `auxxed-turbo.service` |
 | `showCount` | `true` | The count of new downloads beside the glyph |
 | `folder` | `""` | Empty for the XDG download folder (`~/.config/user-dirs.dirs`) |
 | `moveTo` | `"~/Work"` | Where Move sends a file |
@@ -86,12 +107,16 @@ In the panel under Settings, saved with the bar entry in `shell.json`:
 
 `bridge/downloads.py` (Python standard library only) runs as one long-lived watcher. Once a second it stats the folder (and qBittorrent's resume folder); when either changed, and every 30 s regardless, it lists the folder's newest 200 entries, checks any it hasn't seen, and prints one JSON line, but only when something changed. At rest it uses about 20 MB of memory and well under 1 % of a core. The Service restarts it with backoff (1 s, 2 s, 4 s … 60 s) if it ever exits. The safety sheet and IPC `check` run the bridge once for the full report with lines; moves run it once too.
 
+`bridge/turbo.py` is a second long-lived watcher, there only while Turbo is on. It asks aria2's JSON-RPC on 127.0.0.1 (one multicall) every second while something downloads and every 2 s otherwise, runs the tuner, and prints a JSON line when anything changed. It takes the download folder and the panel's pause, resume, cancel and retry on stdin. It never talks to anything but aria2 on 127.0.0.1, and it deletes a file only when cancelling an aria2 download that is unfinished (its `.aria2` control file still there) directly inside the download folder.
+
 qBittorrent's resume files (`~/.local/share/qBittorrent/BT_backup/*.fastresume`) are read, never written, to tell which files belong to a torrent and whether it's still downloading.
 
 ## Files it writes
 
 - `~/.cache/auxxed.downloads/verdicts.json`: verdicts keyed by inode, size and mtime (at most 600), so files aren't re-read after a restart
 - `~/.local/state/auxxed.downloads/state.json`: when the panel was last opened, and which arrivals were already announced
+- `~/.local/state/auxxed.downloads/turbo/`: aria2's config with its RPC secret (`aria2.conf`, mode 0600), aria2's session (`session.txt`), what each site settled on (`hosts.json`) and whether the add-on has sent anything yet (`state.json`)
+- `~/.config/systemd/user/auxxed-turbo.service`: the unit that runs aria2
 
 Nothing is written into the plugin folder.
 
@@ -99,6 +124,7 @@ Nothing is written into the plugin folder.
 
 ```
 python3 -I tests/test_bridge.py      # crafted files in a temp folder; none is ever run
+python3 -I tests/test_turbo.py       # a fake aria2 on 127.0.0.1 and a simulated tuner; nothing is downloaded
 python3 -I tests/test_hardening.py
 node tests/test_downloads.js
 ```
@@ -106,6 +132,8 @@ node tests/test_downloads.js
 ## Removing
 
 ```
+systemctl --user disable --now auxxed-turbo.service
+rm ~/.config/systemd/user/auxxed-turbo.service
 omarchy plugin remove auxxed.downloads
 rm -rf ~/.cache/auxxed.downloads ~/.local/state/auxxed.downloads
 ```

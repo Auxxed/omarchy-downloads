@@ -148,7 +148,10 @@ Item {
   // Settings arrive from the leader; the first push starts the watcher.
   onFolderSettingChanged: restartWatcher()
   onOldDaysChanged: restartWatcher()
-  onConfiguredChanged: if (configured) restartWatcher()
+  onConfiguredChanged: if (configured) {
+    restartWatcher()
+    startTurboWatcher()
+  }
 
   Timer {
     interval: root.watching ? 15000 : 60000
@@ -314,5 +317,230 @@ Item {
     interval: 5000
     running: root.notice !== ""
     onTriggered: root.notice = ""
+  }
+
+  // ----------------------------------------------------------------- turbo
+  //
+  // Big downloads over many connections, through aria2. A second watcher
+  // (bridge/turbo.py watch) asks aria2 on 127.0.0.1 every second or so,
+  // tunes what runs and prints a JSON line whenever anything changes. It
+  // is told the download folder, and the panel's pause, resume, cancel and
+  // retry, on stdin.
+
+  property bool turboOn: true
+  property var turbo: D.emptyTurbo()
+  property string turboDir: ""
+  property int turboFailures: 0
+  property double turboStartedAt: 0
+
+  signal turboFailed(var event)
+
+  readonly property string turboPath: {
+    var url = String(Qt.resolvedUrl("bridge/turbo.py"))
+    return url.indexOf("file://") === 0 ? url.slice(7) : url
+  }
+
+  function turboBridge(args) {
+    return ["/usr/bin/python3", "-I", "-S", root.turboPath].concat(args)
+  }
+
+  function applyTurbo(msg) {
+    var t = D.cleanTurbo(msg)
+    turbo = t
+    if (t.notice !== "") root.notice = t.notice
+    for (var i = 0; i < t.events.length; i++) turboFailed(t.events[i])
+  }
+
+  // aria2's default folder follows the one this panel lists.
+  function syncTurboDir() {
+    var d = scan.ok ? scan.dir : ""
+    if (d === "" || d === turboDir || !turboWatcher.running) return
+    turboDir = d
+    turboWatcher.write("dir " + d + "\n")
+  }
+
+  function turboCommand(verb, gid) {
+    var v = D.cleanVerb(verb)
+    if (v === "" || !D.GID.test(String(gid)) || !turboWatcher.running) return false
+    turboWatcher.write(v + " " + gid + "\n")
+    return true
+  }
+
+  function startTurboWatcher() {
+    if (!configured || !turboOn || turboWatcher.running) return
+    turboRespawn.stop()
+    turboWatcher.running = true
+  }
+
+  onScanChanged: syncTurboDir()
+  onTurboOnChanged: {
+    if (turboOn) {
+      startTurboWatcher()
+      return
+    }
+    turboRespawn.stop()
+    if (turboWatcher.running) turboWatcher.signal(15)
+    turbo = D.emptyTurbo()
+  }
+
+  Process {
+    id: turboWatcher
+    command: root.turboBridge(["watch"])
+    stdinEnabled: true
+    stdout: SplitParser {
+      splitMarker: "\n"
+      onRead: function(line) {
+        if (line.length > root.maxLine) return
+        var msg = root.parse(line)
+        if (msg) root.applyTurbo(msg)
+      }
+    }
+    onStarted: {
+      root.turboStartedAt = Date.now()
+      root.turboDir = ""
+      root.syncTurboDir()
+    }
+    onExited: function(exitCode) {
+      if (!root.turboOn || !root.configured) return
+      if (Date.now() - root.turboStartedAt > 60000) root.turboFailures = 0
+      root.turboFailures++
+      turboRespawn.interval = D.backoff(root.turboFailures)
+      turboRespawn.restart()
+    }
+  }
+
+  Timer {
+    id: turboRespawn
+    repeat: false
+    onTriggered: root.startTurboWatcher()
+  }
+
+  // Setting up and starting aria2: one step at a time, stopping at the
+  // first that fails. The bridge answers JSON; systemctl its exit code.
+
+  property bool turboBusy: false
+  property var turboSteps: []
+  property string turboDone: ""
+  property string turboStepOut: ""
+  property string turboStepErr: ""
+
+  function runTurbo(steps, doneText) {
+    if (turboBusy) {
+      lastError = "Busy with the last request"
+      return false
+    }
+    turboBusy = true
+    lastError = ""
+    turboSteps = steps.slice(1)
+    turboDone = doneText
+    turboStepOut = ""
+    turboStepErr = ""
+    turboStep.command = steps[0]
+    turboStep.running = true
+    return true
+  }
+
+  function setupTurbo() {
+    if (!scan.ok || scan.dir === "") {
+      lastError = "The download folder could not be read"
+      return false
+    }
+    return runTurbo([
+      turboBridge(["setup", "--dir", scan.dir]),
+      ["/usr/bin/systemctl", "--user", "daemon-reload"],
+      ["/usr/bin/systemctl", "--user", "enable", "--now", D.TURBO_UNIT]
+    ], "Turbo is on. Connect Firefox next.")
+  }
+
+  function startTurbo() {
+    return runTurbo([["/usr/bin/systemctl", "--user", "enable", "--now", D.TURBO_UNIT]], "aria2 started")
+  }
+
+  Process {
+    id: turboStep
+    stdout: SplitParser {
+      splitMarker: ""
+      onRead: function(chunk) { if (root.turboStepOut.length + chunk.length <= 65536) root.turboStepOut += chunk }
+    }
+    stderr: SplitParser {
+      splitMarker: "\n"
+      onRead: function(line) { if (root.turboStepErr === "") root.turboStepErr = D.plain(line, 200) }
+    }
+    onExited: function(exitCode) {
+      var msg = root.parse(root.turboStepOut)
+      var err = root.turboStepErr
+      root.turboStepOut = ""
+      root.turboStepErr = ""
+      if (exitCode !== 0 || (msg && msg.ok === false)) {
+        root.turboBusy = false
+        root.turboSteps = []
+        root.lastError = msg && msg.error ? D.plain(msg.error, 200) : (err || "That did not work (exit " + exitCode + ")")
+        return
+      }
+      if (root.turboSteps.length > 0) {
+        turboStep.command = root.turboSteps[0]
+        root.turboSteps = root.turboSteps.slice(1)
+        turboStep.running = true
+        return
+      }
+      root.turboBusy = false
+      root.notice = root.turboDone
+      root.startTurboWatcher()
+      if (turboWatcher.running) turboWatcher.write("refresh\n")
+    }
+  }
+
+  Timer {
+    interval: 60000
+    running: turboStep.running
+    onTriggered: turboStep.signal(15)
+  }
+
+  // The RPC secret for the add-on: read by the bridge, handed to wl-copy
+  // on stdin, never on a command line.
+
+  property string secretBuf: ""
+  property string pendingCopy: ""
+
+  function copySecret() {
+    if (secretProc.running || copyProc.running) return false
+    secretBuf = ""
+    secretProc.running = true
+    return true
+  }
+
+  Process {
+    id: secretProc
+    command: root.turboBridge(["secret"])
+    stdout: SplitParser {
+      splitMarker: ""
+      onRead: function(chunk) { if (root.secretBuf.length + chunk.length <= 4096) root.secretBuf += chunk }
+    }
+    onExited: function(exitCode) {
+      var msg = root.parse(root.secretBuf)
+      root.secretBuf = ""
+      if (!msg || msg.ok !== true || !/^[A-Za-z0-9_-]{24,128}$/.test(String(msg.secret))) {
+        root.lastError = "Set up Turbo first"
+        return
+      }
+      root.pendingCopy = String(msg.secret)
+      copyProc.running = true
+    }
+  }
+
+  Process {
+    id: copyProc
+    command: ["/usr/bin/wl-copy"]
+    stdinEnabled: true
+    onStarted: {
+      write(root.pendingCopy)
+      root.pendingCopy = ""
+      stdinEnabled = false
+    }
+    onExited: function(exitCode) {
+      stdinEnabled = true
+      if (exitCode === 0) root.notice = "Secret copied. Paste it into the add-on's server settings."
+      else root.lastError = "Could not copy the secret"
+    }
   }
 }

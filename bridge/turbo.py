@@ -125,6 +125,10 @@ def flags_path():
     return os.path.join(state_dir(), "state.json")
 
 
+def tracks_path():
+    return os.path.join(state_dir(), "tracks.json")
+
+
 def unit_dir():
     return os.path.join(xdg("XDG_CONFIG_HOME", ".config"), "systemd", "user")
 
@@ -480,12 +484,39 @@ class Track:
             "tried": [[n, int(self.trials[n])] for n in sorted(self.trials)],
         }
 
+    def saved(self):
+        """What a restarted watcher needs to carry on: the trials so far,
+        and whether it already settled."""
+        return {
+            "host": self.host,
+            "start": self.start,
+            "learned": self.learned,
+            "phase": self.phase if self.phase in ("settled", "off") else "run",
+            "note": self.note if self.phase == "off" else "",
+            "tried": [[n, int(self.trials[n])] for n in sorted(self.trials)],
+        }
+
+    def restore(self, saved):
+        if not isinstance(saved, dict) or saved.get("host") != self.host:
+            return False
+        tried = saved.get("tried") if isinstance(saved.get("tried"), list) else []
+        self.trials = {as_int(t[0]): float(as_int(t[1])) for t in tried
+                       if isinstance(t, list) and len(t) == 2 and as_int(t[0]) in LEVELS}
+        if as_int(saved.get("start")) in LEVELS:
+            self.start = as_int(saved["start"])
+        self.learned = saved.get("learned") is True
+        if saved.get("phase") in ("settled", "off"):
+            self.phase, self.note = saved["phase"], clean(saved.get("note") or "", 120)
+        return True
+
 
 class Tuner:
-    def __init__(self, hosts):
+    def __init__(self, hosts, saved=None):
         self.hosts = hosts          # host -> {conns, rate, at, n}
         self.tracks = {}            # gid -> Track
-        self.dirty = False
+        self.saved = saved or {}    # gid -> Track.saved(), from before a restart
+        self.dirty = False          # hosts changed
+        self.moved = False          # tracks changed
 
     def learned(self, host):
         rec = self.hosts.get(host)
@@ -493,11 +524,12 @@ class Tuner:
             return as_int(rec["conns"])
         return None
 
-    def learn(self, host, level, rate, now):
+    def learn(self, host, level, rate, at=None):
         if not host:
             return
         old = self.hosts.get(host) if isinstance(self.hosts.get(host), dict) else {}
-        self.hosts[host] = {"conns": level, "rate": int(rate), "at": int(now), "n": as_int(old.get("n")) + 1}
+        at = time.time() if at is None else at
+        self.hosts[host] = {"conns": level, "rate": int(rate), "at": int(at), "n": as_int(old.get("n")) + 1}
         if len(self.hosts) > HOSTS_MAX:
             for h in sorted(self.hosts, key=lambda k: as_int(self.hosts[k].get("at")))[:len(self.hosts) - HOSTS_MAX]:
                 del self.hosts[h]
@@ -511,6 +543,7 @@ class Tuner:
         for gid in list(self.tracks):
             if gid not in present:
                 del self.tracks[gid]
+                self.moved = True
         active = [r for r in rows if r["status"] == "active" and not r["torrent"]]
         solo = len(active) == 1
         for r in rows:
@@ -527,7 +560,10 @@ class Tuner:
                 learned = self.learned(r["host"])
                 t = Track(r["host"], level, learned or START, learned is not None, now)
                 self.tracks[gid] = t
-                if not r["http"] or r["torrent"]:
+                self.moved = True
+                if t.restore(self.saved.pop(gid, None)):
+                    pass        # the shell restarted mid-download: carry on, at what aria2 runs now
+                elif not r["http"] or r["torrent"]:
                     t.phase, t.note = "off", "not over HTTP"
                 elif r["total"] < TUNE_MIN_BYTES:
                     t.phase, t.note = "off", "small"
@@ -549,6 +585,7 @@ class Tuner:
                 continue
             rate = (r["done"] - t.w_b) / (now - t.w_t)
             t.trials[t.level] = rate
+            self.moved = True
             left = (r["total"] - r["done"]) / max(rate, 1.0)
             nxt = next_trial(t.trials, t.start) if left > TUNE_MIN_LEFT_S else None
             if nxt is not None:
@@ -560,8 +597,11 @@ class Tuner:
             if chosen != t.level:
                 t.level = chosen
                 actions.append((gid, chosen))
-            self.learn(t.host, chosen, t.trials[chosen], now)
+            self.learn(t.host, chosen, t.trials[chosen])
         return actions
+
+    def state(self):
+        return {gid: t.saved() for gid, t in self.tracks.items()}
 
 
 # ----------------------------------------------------------------- watching
@@ -594,7 +634,9 @@ class Watch:
         self.rpc = None
         self.synced = None
         hosts = load_json(hosts_path()).get("hosts")
-        self.tuner = Tuner(hosts if isinstance(hosts, dict) else {})
+        saved = load_json(tracks_path()).get("tracks")
+        self.tuner = Tuner(hosts if isinstance(hosts, dict) else {},
+                           {g: v for g, v in saved.items() if GID_RE.fullmatch(g)} if isinstance(saved, dict) else {})
         self.ua, self.ua_at = "", 0.0
         flags = load_json(flags_path())
         self.addon_seen = flags.get("addonSeen") is True
@@ -715,6 +757,9 @@ class Watch:
             if self.tuner.dirty:
                 save_json(hosts_path(), {"hosts": self.tuner.hosts})
                 self.tuner.dirty = False
+            if self.tuner.moved:
+                save_json(tracks_path(), {"tracks": self.tuner.state()})
+                self.tuner.moved = False
 
         for r in rows:
             if r["status"] in ("complete", "removed"):

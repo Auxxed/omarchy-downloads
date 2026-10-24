@@ -115,7 +115,7 @@ qBittorrent's resume files (`~/.local/share/qBittorrent/BT_backup/*.fastresume`)
 
 - `~/.cache/auxxed.downloads/verdicts.json`: verdicts keyed by inode, size and mtime (at most 600), so files aren't re-read after a restart
 - `~/.local/state/auxxed.downloads/state.json`: when the panel was last opened, and which arrivals were already announced
-- `~/.local/state/auxxed.downloads/turbo/`: aria2's config with its RPC secret (`aria2.conf`, mode 0600), aria2's session (`session.txt`), what each site settled on (`hosts.json`) and whether the add-on has sent anything yet (`state.json`)
+- `~/.local/state/auxxed.downloads/turbo/`: aria2's config with its RPC secret (`aria2.conf`, mode 0600), aria2's session (`session.txt`), what each site settled on (`hosts.json`), the tuner's progress per download so a shell restart doesn't start it over (`tracks.json`) and whether the add-on has sent anything yet (`state.json`)
 - `~/.config/systemd/user/auxxed-turbo.service`: the unit that runs aria2
 
 Nothing is written into the plugin folder.

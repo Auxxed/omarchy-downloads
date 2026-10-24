@@ -22,6 +22,7 @@ import stat  # noqa: E402
 import subprocess  # noqa: E402
 import tempfile  # noqa: E402
 import threading  # noqa: E402
+import time  # noqa: E402
 import unittest  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -377,6 +378,45 @@ class TunerTicks(unittest.TestCase):
         tuner.tick(6, [], {})
         self.assertEqual(tuner.tracks, {})
 
+    def test_a_restarted_watcher_carries_on_where_it_was(self):
+        rates = {4: 10 * self.MB, 8: 30 * self.MB, 12: 40 * self.MB, 16: 44 * self.MB}
+        sim = Simulated(rates)
+        first = tb.Tuner({})
+        self.assertEqual([lvl for _, lvl in sim.run(first, 25)], [12])
+        saved = json.loads(json.dumps(first.state()))      # through tracks.json
+        self.assertEqual(saved[GID]["tried"], [[8, 30 * self.MB]])
+        # The shell restarts: a new tuner, aria2 still running 12.
+        second = tb.Tuner({}, saved)
+        actions = sim.run(second, 100, start=1000.0)
+        self.assertEqual([lvl for _, lvl in actions], [16, 12])
+        t = second.tracks[GID]
+        self.assertEqual(sorted(t.trials), [8, 12, 16])
+        self.assertEqual(t.phase, "settled")
+        self.assertEqual(second.hosts["files.example.net"]["conns"], 12)
+
+    def test_a_settled_download_stays_settled_after_a_restart(self):
+        sim = Simulated({4: 10 * self.MB, 8: 30 * self.MB, 12: 40 * self.MB, 16: 44 * self.MB})
+        first = tb.Tuner({})
+        sim.run(first, 120)
+        self.assertEqual(first.tracks[GID].phase, "settled")
+        second = tb.Tuner({}, json.loads(json.dumps(first.state())))
+        self.assertEqual(sim.run(second, 60, start=500.0), [])
+        self.assertEqual(second.tracks[GID].phase, "settled")
+        self.assertEqual(second.tracks[GID].level, 12)
+
+    def test_saved_progress_for_another_host_is_ignored(self):
+        sim = Simulated({8: 30 * self.MB, 12: 40 * self.MB})
+        saved = {GID: {"host": "other.example", "start": 16, "learned": True, "phase": "settled", "tried": [[16, 1]]}}
+        tuner = tb.Tuner({}, saved)
+        sim.run(tuner, 2)
+        self.assertEqual(tuner.tracks[GID].start, 8)
+        self.assertEqual(tuner.tracks[GID].phase, "warm")
+
+    def test_hosts_are_stamped_with_the_wall_clock(self):
+        tuner = tb.Tuner({})
+        tuner.learn("a.example", 8, 1)
+        self.assertLess(abs(tuner.hosts["a.example"]["at"] - time.time()), 5)
+
     def test_host_memory_is_capped(self):
         hosts = {"h%d.example" % i: {"conns": 8, "rate": 1, "at": i, "n": 1} for i in range(tb.HOSTS_MAX)}
         tuner = tb.Tuner(hosts)
@@ -480,6 +520,10 @@ class Watching(Base):
         self.assertEqual(fake.downloads[GID]["options"]["split"], "16")
         self.assertEqual(fake.downloads[GID]["options"]["max-connection-per-server"], "16")
         self.assertEqual(w.meta[GID]["level"], 16)
+        saved = json.loads(pathlib.Path(tb.tracks_path()).read_text())["tracks"]
+        self.assertEqual(saved[GID]["host"], "files.example.net")
+        self.assertEqual(saved[GID]["start"], 16)
+        self.assertEqual(stat.S_IMODE(os.stat(tb.tracks_path()).st_mode), 0o600)
 
     def test_pause_resume_clear(self):
         fake = self.running()

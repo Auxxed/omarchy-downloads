@@ -174,6 +174,7 @@ function cleanFile(raw, detail) {
     verdict: verdict,
     reasons: reasons,
     embedded: whole(raw.embedded),
+    took: num(raw.took, 0, 90 * 86400, 0),
     origin: cleanOrigin(raw.origin)
   }
 }
@@ -334,11 +335,24 @@ function originTip(f) {
   return ""
 }
 
+// How long a download took, when the bridge saw it start: "took 6m 21s".
+// Anything under a second is not worth a word.
+function tookText(f) {
+  return f && f.took >= 1 ? "took " + duration(f.took) : ""
+}
+
+// The long form, with the average: "Downloaded in 6m 21s · 187 MB/s on average".
+function tookLine(f) {
+  if (!f || !(f.took >= 1)) return ""
+  return "Downloaded in " + duration(f.took) + (!f.isDir && f.size > 0 ? " · " + rate(f.size / f.took) + " on average" : "")
+}
+
 // The line under a file's name.
 function detail(f, now) {
   if (!f) return ""
   var parts = []
   if (!f.isDir) parts.push(bytes(f.size))
+  if (tookText(f)) parts.push(tookText(f))
   parts.push(age(f.mtime, now))
   var o = originText(f)
   if (o) parts.push(o)
@@ -467,6 +481,7 @@ function arrivalNotice(rows) {
   if (rows.length === 1) {
     var f = rows[0]
     var body = f.verdict === "safe" ? f.label : chip(f.verdict).label + ": " + f.summary
+    if (tookLine(f)) body += ". " + tookLine(f)
     return {
       headline: noticeText("Downloaded: " + f.name + (f.isDir ? "" : " · " + bytes(f.size)), 120),
       body: noticeText(body, 240),
@@ -506,7 +521,9 @@ function statusJson(scan, now, seenAt) {
   var files = scan && scan.ok ? scan.files : []
   var newest = []
   for (var i = 0; i < files.length && i < 5; i++) {
-    newest.push({ name: files[i].name, verdict: files[i].verdict, size: files[i].size, age: age(files[i].mtime, now) })
+    var row = { name: files[i].name, verdict: files[i].verdict, size: files[i].size, age: age(files[i].mtime, now) }
+    if (files[i].took >= 1) row.tookSeconds = Math.round(files[i].took)
+    newest.push(row)
   }
   return {
     ok: !!(scan && scan.ok),

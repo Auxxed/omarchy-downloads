@@ -81,6 +81,21 @@ test("the detail line has size, age and origin", () => {
   assert.strictEqual(D.detail(file({ isDir: true }), NOW), "5m")
 })
 
+test("a timed download says how long it took and how fast", () => {
+  const f = file({ size: 71302138257, took: 381.4, origin: { host: "tunnel5.dlproxy.uk" } })
+  assert.strictEqual(D.detail(f, NOW), "71.3 GB · took 6m 21s · 5m · tunnel5.dlproxy.uk")
+  assert.strictEqual(D.tookLine(f), "Downloaded in 6m 21s · 187 MB/s on average")
+  assert.strictEqual(D.tookLine(file({ isDir: true, size: 0, took: 9658 })), "Downloaded in 2h 40m")
+  // Untimed or instant: nothing said.
+  for (const t of [undefined, 0, 0.4, NaN]) {
+    assert.strictEqual(D.tookText(file({ took: t })), "")
+    assert.strictEqual(D.tookLine(file({ took: t })), "")
+  }
+  assert.strictEqual(D.cleanFile(Object.assign(file(), { took: 12.5 })).took, 12.5)
+  for (const bad of [-1, "12", 1e12, Infinity, null])
+    assert.strictEqual(D.cleanFile(Object.assign(file(), { took: bad })).took, 0, String(bad))
+})
+
 test("origin tooltip carries the full URL or the torrent", () => {
   assert.strictEqual(D.originTip(file({ origin: { url: "https://a.example/x.zip", referrer: "https://a.example/" } })),
     "https://a.example/x.zip\nvia https://a.example/")
@@ -225,6 +240,8 @@ test("arrival notice: one file, with its verdict, never an option", () => {
   assert.ok(!safe.headline.startsWith("-"))
   assert.strictEqual(safe.body, "JPEG image")
   assert.strictEqual(safe.urgency, "normal")
+  const timed = D.arrivalNotice([file({ name: "Game.zip", label: "ZIP archive", size: 7.5e9, took: 60 })])
+  assert.strictEqual(timed.body, "ZIP archive. Downloaded in 1m 00s · 125 MB/s on average")
   assert.strictEqual(D.arrivalNotice([]), null)
 })
 
@@ -253,6 +270,8 @@ test("status JSON", () => {
   const s = D.statusJson(scan([file({ verdict: "look", arrived: NOW - MIN }), file({ name: "b", arrived: NOW - 2 * HOUR })], { partials: 1 }), NOW, NOW - HOUR)
   assert.deepStrictEqual([s.ok, s.items, s.newCount, s.look, s.danger, s.downloading], [true, 2, 1, 1, 0, 1])
   assert.deepStrictEqual(s.newest[0], { name: "photo.jpg", verdict: "look", size: 1200000, age: "5m" })
+  const t = D.statusJson(scan([file({ took: 381.4 })]), NOW, NOW)
+  assert.strictEqual(t.newest[0].tookSeconds, 381)
   assert.strictEqual(D.statusJson(D.cleanScan(null), NOW, 0).ok, false)
 })
 

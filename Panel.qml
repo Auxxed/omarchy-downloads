@@ -1459,6 +1459,7 @@ Panel {
       PanelToolTip {
         visible: rowMouse.containsMouse && !rowDrag.active && !!rowItem.f
         text: rowItem.f ? D.plain((D.originTip(rowItem.f) !== "" ? D.originTip(rowItem.f) + "\n" : "")
+          + (D.tookLine(rowItem.f) !== "" ? D.tookLine(rowItem.f) + "\n" : "")
           + "Click for the safety check, double-click to " + D.openLabel(rowItem.f).toLowerCase(), 500, true) : ""
         fontFamily: root.fontFamily
       }
@@ -1552,6 +1553,17 @@ Panel {
         font.family: root.fontFamily
         font.pixelSize: Style.font.bodySmall
         font.bold: true
+      }
+
+      Text {
+        textFormat: Text.PlainText
+        visible: text !== ""
+        width: parent.width
+        wrapMode: Text.WordWrap
+        text: D.tookLine(rowItem.f)
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
       }
 
       Text {

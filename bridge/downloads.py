@@ -3,8 +3,9 @@
 
     downloads.py [--dir D] [--old-days N] watch
         Stays running. Prints one JSON line whenever the folder's listing
-        changes: the newest 200 entries with size, age, origin and a safety
-        verdict each. Reads commands on stdin, one per line:
+        changes: the newest 200 entries with size, age, origin, a safety
+        verdict and, for downloads it saw start, how long they took. Reads
+        commands on stdin, one per line:
             rescan          look again now
             seen MS         the panel was opened at MS (epoch milliseconds)
         Exits when stdin closes.
@@ -55,11 +56,18 @@ LINE_MAX = 160          # characters per matched line
 SETTLE_S = 4            # a file untouched this long is finished
 FULL_EVERY = 30         # seconds between scans when nothing changes
 CACHE_MAX = 600
+TOOK_MAX = 2000         # finished downloads whose time is remembered
+PENDING_MAX = 200       # downloads being timed at once
 
 PARTIAL_RE = re.compile(r"\.(crdownload|part|partial|download|opdownload|!qb|tmp)$", re.I)
 CONTROLS = re.compile("[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
 BIDI = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 MS_RE = re.compile(r"[0-9]{1,15}")
+# Suffixes a browser or aria2 puts beside (or on) the name it will finish as.
+PAIRED = (".part", ".crdownload", ".download", ".aria2")
+# Firefox names the part file first.XXXXXXXX.rest.part, so
+# "Clive.Barker's.rar" downloads as "Clive.yrl6ecud.Barker's.rar.part".
+FIREFOX_PART = re.compile(r"([^.]+)\.[a-z0-9]{8}((?:\..+)?)", re.I)
 
 # ------------------------------------------------------------- extensions
 
@@ -1196,9 +1204,107 @@ def cache_key(st):
     return "%d:%d:%d:%d:%d" % (ANALYZER, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
-def scan(folder, old_days, cache, torrents, keys=None):
+def running_names(names, torrents):
+    """The names still downloading: what each partial file will finish as
+    (Firefox's empty placeholder already has that name), aria2 files with
+    their control file beside them, and qBittorrent's unfinished torrents."""
+    out = set()
+    for name in names:
+        for suffix in PAIRED:
+            if len(name) > len(suffix) and name.endswith(suffix):
+                base = name[:-len(suffix)]
+                if suffix == ".part" and base not in names:
+                    m = FIREFOX_PART.fullmatch(base)
+                    if m:
+                        base = m.group(1) + m.group(2)
+                out.add(base)
+                break
+    for name, t in torrents.items():
+        if not t["complete"]:
+            out.add(name)
+    return out
+
+
+def entry_id(st):
+    return "%d:%d" % (st.st_ino, st.st_dev)
+
+
+class Clock:
+    """When each download started, and how long the finished ones took.
+
+    A download is timed from the moment its partial file shows up (Firefox's
+    empty placeholder carries that moment as its mtime) to the last write of
+    the finished file. One that was already running when watching began has
+    no known start and is never given a time."""
+
+    def __init__(self, saved=None):
+        saved = saved if isinstance(saved, dict) else {}
+        pending, took = saved.get("pending"), saved.get("took")
+        self.pending = {k: float(v) for k, v in (pending or {}).items()
+                        if isinstance(k, str) and isinstance(v, (int, float))} if isinstance(pending, dict) else {}
+        self.took = {k: [float(v[0]), int(v[1])] for k, v in (took or {}).items()
+                     if isinstance(k, str) and isinstance(v, list) and len(v) == 2
+                     and all(isinstance(x, (int, float)) for x in v)} if isinstance(took, dict) else {}
+        self.unknown = set()
+        self.first = True
+        self.dirty = False
+
+    def saved(self):
+        return {"pending": self.pending, "took": self.took}
+
+    def restart(self):
+        """A new folder: nothing in it was seen starting."""
+        self.pending, self.unknown, self.first, self.dirty = {}, set(), True, True
+
+    def tick(self, running, entries, now):
+        """running: names still downloading. entries: name -> stat for
+        everything in the folder."""
+        for name in running:
+            if name in self.pending or name in self.unknown:
+                continue
+            st = entries.get(name)
+            if st is not None and stat.S_ISREG(st.st_mode) and st.st_size == 0:
+                self.pending[name] = min(now, st.st_mtime)
+            elif self.first:
+                self.unknown.add(name)
+                continue
+            else:
+                self.pending[name] = now
+            self.dirty = True
+        self.unknown &= running
+        for name in [n for n in self.pending if n not in running]:
+            start = self.pending.pop(name)
+            self.dirty = True
+            st = entries.get(name)
+            if st is None:
+                continue        # cancelled
+            end = now if stat.S_ISDIR(st.st_mode) else st.st_mtime
+            if 0 <= end - start <= 90 * 86400:
+                self.took[entry_id(st)] = [round(end - start, 1), int(st.st_mtime_ns // 1000000)]
+        if len(self.pending) > PENDING_MAX:
+            for name in sorted(self.pending, key=self.pending.get)[:len(self.pending) - PENDING_MAX]:
+                del self.pending[name]
+        present = {entry_id(st) for st in entries.values()}
+        gone = [k for k in self.took if k not in present]
+        for k in gone:
+            del self.took[k]
+        if len(self.took) > TOOK_MAX:
+            for k in sorted(self.took, key=lambda k: self.took[k][1])[:len(self.took) - TOOK_MAX]:
+                del self.took[k]
+        self.dirty = self.dirty or bool(gone)
+        self.first = False
+
+    def took_of(self, st):
+        """Seconds the download took, or None. The mtime must still match,
+        so a reused inode never inherits another file's time."""
+        t = self.took.get(entry_id(st))
+        return t[0] if t and t[1] == int(st.st_mtime_ns // 1000000) else None
+
+
+def scan(folder, old_days, cache, torrents, keys=None, clock=None):
     """The folder's newest entries, each with its verdict. cache maps
-    cache_key to a verdict and is updated in place."""
+    cache_key to a verdict and is updated in place, and so does clock, which
+    times the downloads."""
     rows, partials, names = [], 0, set()
     now = time.time()
     old_cut = now - old_days * 86400
@@ -1220,6 +1326,9 @@ def scan(folder, old_days, cache, torrents, keys=None):
     except OSError as exc:
         return {"ok": False, "error": clean(str(exc), 200)}
 
+    running = running_names(names, torrents)
+    if clock is not None:
+        clock.tick(running, dict(rows), now)
     files = []
     for name, st in rows:
         # aria2's control file: never a download of its own.
@@ -1228,9 +1337,9 @@ def scan(folder, old_days, cache, torrents, keys=None):
         if is_partial(name):
             partials += 1
             continue
-        # Firefox keeps an empty placeholder beside NAME.part until it is done;
-        # aria2 writes NAME itself and keeps NAME.aria2 beside it until then.
-        if any((name + suffix) in names for suffix in (".part", ".crdownload", ".download", ".aria2")):
+        # Firefox keeps an empty placeholder beside its part file until it is
+        # done; aria2 writes NAME itself and keeps NAME.aria2 beside it.
+        if name in running and not torrents.get(name):
             partials += 1
             continue
         t = torrents.get(name)
@@ -1274,9 +1383,12 @@ def scan(folder, old_days, cache, torrents, keys=None):
             "exec": bool(st.st_mode & 0o111) and not is_dir,
             "settled": now - st.st_mtime > SETTLE_S,
             "arrived": int(max(st.st_mtime_ns, st.st_ctime_ns) // 1000000),
-            "id": "%d:%d" % (st.st_ino, st.st_dev),
+            "id": entry_id(st),
             "origin": origin,
         }
+        took = clock.took_of(st) if clock is not None else None
+        if took is not None:
+            row["took"] = took
         for k in ("verdict", "kind", "group", "label", "summary", "reasons", "embedded", "entries"):
             if k in verdict:
                 row[k] = verdict[k]
@@ -1346,7 +1458,8 @@ def arrivals(files, watermark, announced, now_ms):
             continue
         known.add(f["id"])
         announced.append(f["id"])
-        fresh.append({k: f.get(k) for k in ("name", "path", "size", "isDir", "verdict", "summary", "label", "id")})
+        fresh.append({k: f.get(k) for k in ("name", "path", "size", "isDir", "verdict", "summary", "label", "id", "took")
+                      if k in f})
     # Everything settled and older than a minute has been considered.
     watermark = max(watermark, now_ms - 60000)
     return fresh, watermark, announced[-ANNOUNCED_MAX:]
@@ -1364,9 +1477,12 @@ def cmd_watch(setting, old_days, args):
     # neither repeats old news nor drops what landed meanwhile.
     watermark = state.get("watermark") if isinstance(state.get("watermark"), int) else int(time.time() * 1000)
     announced = [a for a in state.get("announced", []) if isinstance(a, str)][-ANNOUNCED_MAX:]
+    clock = Clock(state.get("clock"))
 
     def save_state():
-        save_json(state_path(), {"seenAt": seen_at, "watermark": watermark, "announced": announced})
+        save_json(state_path(), {"seenAt": seen_at, "watermark": watermark, "announced": announced,
+                                 "clock": clock.saved()})
+        clock.dirty = False
 
     last_sig, last_body, next_full, force = None, None, 0.0, True
     cache_dirty_at, cache_size, keys = 0.0, len(cache), set()
@@ -1396,7 +1512,9 @@ def cmd_watch(setting, old_days, args):
                     force = True
         now = time.time()
         if folder is None or force and resolve_dir(setting) != folder:
-            folder = resolve_dir(setting)
+            was, folder = folder, resolve_dir(setting)
+            if was is not None and folder != was:
+                clock.restart()
         if folder is None:
             body = {"type": "scan", "ok": False, "error": "No download folder", "seenAt": seen_at}
             text = json.dumps(body, sort_keys=True)
@@ -1411,7 +1529,7 @@ def cmd_watch(setting, old_days, args):
             continue
         torrents = qbt_torrents(folder)
         keys = set()
-        result = scan(folder, old_days, cache, torrents, keys)
+        result = scan(folder, old_days, cache, torrents, keys, clock)
         last_sig, force = sig, False
         unsettled = result.get("ok") and any(not f["settled"] for f in result["files"])
         next_full = now + (1 if unsettled else FULL_EVERY)
@@ -1421,6 +1539,8 @@ def cmd_watch(setting, old_days, args):
             if fresh:
                 body["arrived"] = fresh
                 save_state()
+        if clock.dirty:
+            save_state()
         text = json.dumps(body, sort_keys=True)
         if text != last_body:
             last_body = text

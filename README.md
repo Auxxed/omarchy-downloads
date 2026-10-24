@@ -5,10 +5,11 @@ Your download folder in the Omarchy bar, newest first, with a **safety glance** 
 You download `Call of Duty Modern Warfare 4.sh` and wonder whether it's safe to run. The panel already says **Look first**: a YAD Simple Installer that unpacks programs from inside itself and runs them, with 74.3 GB packed inside that no check can see into, and an `eval` on lines 309 and 364. It came from a torrent in qBittorrent. You get that answer without running anything.
 
 - **Bar:** a tray glyph, dim at rest. It turns the accent colour, with a count, when downloads land, until you open the panel. It turns urgent (a shield) when a file rated **Danger** arrived in the last 24 hours. The tooltip lists the newest three with their verdicts. Left click opens the panel, right click opens the folder.
-- **Panel:** NEWEST, SAFETY, FOLDER and CLEANUP at a glance, then the files: an icon for the type, the name, size, age and where it came from (the site's host, from the `user.xdg.origin.url` that Chromium and Brave set, with the full URL in the tooltip, or "torrent" for qBittorrent's downloads), and a verdict chip. Click a file for its safety sheet: every reason, the script lines behind each one with line numbers, and the actions.
+- **Panel:** NEWEST, SAFETY, FOLDER and CLEANUP at a glance, then the files: an icon for the type, the name, size, how long it took to download, age and where it came from (the site's host, from the `user.xdg.origin.url` that Chromium and Brave set, with the full URL in the tooltip, or "torrent" for qBittorrent's downloads), and a verdict chip. Click a file for its safety sheet: every reason, the script lines behind each one with line numbers, and the actions.
 - **Actions:** Open, Show in folder, Copy path, Copy file (`text/uri-list`, to paste into a file manager or chat), Move to `~/Work` (or the Pictures, Videos, Music or Documents folder for that type), and Trash (two presses; it goes to the desktop Trash through `gio trash`, so it can be restored). You can also drag a row into any window to hand the file over.
 - **Opening never runs anything.** Scripts and launchers open as text in `less -L` (no LESSOPEN preprocessor). Programs, packages, files with the executable bit and anything rated Danger are never opened from the panel.
-- **Tells you when a download lands:** "Downloaded: name · 1.2 GB", with the verdict when it isn't Safe-looking. Partial downloads (`.crdownload`, `.part` with Firefox's placeholder, `.download`, `.!qB`) wait until they finish. Torrents are left to the qBittorrent plugin, which announces its own.
+- **Tells you when a download lands:** "Downloaded: name · 1.2 GB", with the verdict when it isn't Safe-looking and how long it took. Partial downloads (`.crdownload`, `.part` with Firefox's placeholder, `.download`, `.!qB`, aria2's) wait until they finish.
+- **How long each download took:** "71.3 GB · took 6m 21s", with the average speed in the tooltip and the safety sheet. The clock starts when the partial file appears (for Firefox, when its placeholder is made) and stops at the finished file's last write, so a paused download counts its pause. Downloads that started while the bar wasn't watching get no time rather than a wrong one. Torrents are left to the qBittorrent plugin, which announces its own.
 - **Cleanup:** "12 files older than 30 days · 4.3 GB", with a Review filter. Nothing is ever deleted on its own.
 
 ## The safety glance
@@ -82,7 +83,7 @@ The add-on cancels Firefox's copy before handing a download over, so keep aria2 
 
 ```
 omarchy-shell downloads open | close | toggle
-omarchy-shell downloads status          # JSON: items, new, look/danger counts, downloading, old, newest five
+omarchy-shell downloads status          # JSON: items, new, look/danger counts, downloading, old, newest five (with tookSeconds when timed)
 omarchy-shell downloads check <path>    # JSON: the verdict with reasons and lines
 omarchy-shell downloads turbo           # JSON: Turbo's stage, speed, sites learned, each download and its tuning
 ```
@@ -114,7 +115,7 @@ qBittorrent's resume files (`~/.local/share/qBittorrent/BT_backup/*.fastresume`)
 ## Files it writes
 
 - `~/.cache/auxxed.downloads/verdicts.json`: verdicts keyed by inode, size and mtime (at most 600), so files aren't re-read after a restart
-- `~/.local/state/auxxed.downloads/state.json`: when the panel was last opened, and which arrivals were already announced
+- `~/.local/state/auxxed.downloads/state.json`: when the panel was last opened, which arrivals were already announced, when each running download started and how long finished ones took (by inode, dropped when the file leaves the folder)
 - `~/.local/state/auxxed.downloads/turbo/`: aria2's config with its RPC secret (`aria2.conf`, mode 0600), aria2's session (`session.txt`), what each site settled on (`hosts.json`), the tuner's progress per download so a shell restart doesn't start it over (`tracks.json`) and whether the add-on has sent anything yet (`state.json`)
 - `~/.config/systemd/user/auxxed-turbo.service`: the unit that runs aria2
 

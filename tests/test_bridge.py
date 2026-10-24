@@ -411,6 +411,14 @@ class Listing(Base):
         self.assertEqual(result["partials"], 1)
         self.assertNotIn("torrent", rows["Elsewhere.iso"]["origin"])
 
+    def test_firefox_part_with_a_random_infix_hides_its_placeholder(self):
+        self.put("Clive.Barker's.rar", b"")
+        self.put("Clive.yrl6ecud.Barker's.rar.part", b"x")
+        self.put("done.txt", b"hello")
+        result = dl.scan(self.dir, 30, {}, {})
+        self.assertEqual([f["name"] for f in result["files"]], ["done.txt"])
+        self.assertEqual(result["partials"], 2)
+
     def test_bdecode_is_bounded(self):
         self.assertIsNone(dl.bdecode(b"l" * 5000))
         self.assertIsNone(dl.bdecode(b"99999:abc"))
@@ -424,6 +432,83 @@ class Listing(Base):
         self.assertEqual(dl.resolve_dir("~/Downloads"), os.path.realpath(self.dir))
         self.assertIsNone(dl.resolve_dir("relative/path"))
         self.assertIsNone(dl.resolve_dir("/nonexistent/x"))
+
+
+class Timing(Base):
+    def path(self, name):
+        return os.path.join(self.dir, name)
+
+    def rows(self, clock):
+        return {f["name"]: f for f in dl.scan(self.dir, 30, {}, {}, None, clock)["files"]}
+
+    def test_a_firefox_download_is_timed_from_its_placeholder(self):
+        clock = dl.Clock()
+        self.put("Game.zip", b"", age=120)
+        self.put("Game.abcdefgh.zip.part", b"x" * 10, age=0)
+        self.assertNotIn("Game.zip", self.rows(clock))
+        start = clock.pending["Game.zip"]
+        os.replace(self.path("Game.abcdefgh.zip.part"), self.path("Game.zip"))
+        os.utime(self.path("Game.zip"), (start + 100, start + 100))
+        row = self.rows(clock)["Game.zip"]
+        self.assertAlmostEqual(row["took"], 100, delta=0.2)
+        self.assertEqual(clock.pending, {})
+
+    def test_an_aria2_download_is_timed_from_when_it_showed_up(self):
+        clock = dl.Clock()
+        self.rows(clock)
+        self.put("big.iso", b"x" * 10, age=0)
+        self.put("big.iso.aria2", b"x", age=0)
+        self.assertNotIn("big.iso", self.rows(clock))
+        start = clock.pending["big.iso"]
+        self.assertLess(abs(start - time.time()), 5)
+        os.unlink(self.path("big.iso.aria2"))
+        os.utime(self.path("big.iso"), (start + 75, start + 75))
+        self.assertAlmostEqual(self.rows(clock)["big.iso"]["took"], 75, delta=0.2)
+
+    def test_a_download_already_running_when_watching_began_gets_no_time(self):
+        self.put("big.iso", b"x" * 10, age=0)
+        self.put("big.iso.aria2", b"x", age=0)
+        clock = dl.Clock()
+        self.rows(clock)
+        self.rows(clock)
+        self.assertEqual(clock.pending, {})
+        os.unlink(self.path("big.iso.aria2"))
+        self.assertNotIn("took", self.rows(clock)["big.iso"])
+
+    def test_a_cancelled_download_leaves_nothing_behind(self):
+        clock = dl.Clock()
+        self.rows(clock)
+        self.put("a.iso.crdownload", b"x")
+        self.rows(clock)
+        self.assertIn("a.iso", clock.pending)
+        os.unlink(self.path("a.iso.crdownload"))
+        self.rows(clock)
+        self.assertEqual((clock.pending, clock.took), ({}, {}))
+
+    def test_times_survive_a_restart_but_never_pass_to_a_reused_inode(self):
+        clock = dl.Clock()
+        self.rows(clock)
+        self.put("big.iso", b"x", age=0)
+        self.put("big.iso.aria2", b"x", age=0)
+        self.put("next.iso", b"x", age=0)
+        self.put("next.iso.aria2", b"x", age=0)
+        self.rows(clock)
+        start = clock.pending["big.iso"]
+        os.unlink(self.path("big.iso.aria2"))
+        os.utime(self.path("big.iso"), (start + 30, start + 30))
+        self.rows(clock)
+        again = dl.Clock(json.loads(json.dumps(clock.saved())))
+        self.assertIn("next.iso", again.pending)       # still running: keeps its start
+        st = os.lstat(self.path("big.iso"))
+        self.assertAlmostEqual(again.took_of(st), 30, delta=0.2)
+        os.utime(self.path("big.iso"), (start + 99, start + 99))
+        self.assertIsNone(again.took_of(os.lstat(self.path("big.iso"))))
+
+    def test_saved_junk_is_ignored(self):
+        clock = dl.Clock({"pending": {"a": "x", "b": 5}, "took": {"1:2": [1], "3:4": [2.5, 7], "5:6": "x"}})
+        self.assertEqual(clock.pending, {"b": 5.0})
+        self.assertEqual(clock.took, {"3:4": [2.5, 7]})
+        self.assertEqual(dl.Clock("nonsense").saved(), {"pending": {}, "took": {}})
 
 
 class Arrivals(unittest.TestCase):
@@ -448,6 +533,12 @@ class Arrivals(unittest.TestCase):
         self.assertEqual(mark, 940000)
         _, _, known = dl.arrivals([], 0, [str(i) for i in range(1000)], 1)
         self.assertEqual(len(known), dl.ANNOUNCED_MAX)
+
+    def test_an_arrival_carries_how_long_it_took(self):
+        timed = dict(self.row("1:1", 2000), took=12.5)
+        fresh, _, _ = dl.arrivals([timed, self.row("2:1", 2000)], 1000, [], 5000)
+        self.assertEqual(fresh[0]["took"], 12.5)
+        self.assertNotIn("took", fresh[1])
 
 
 class Commands(Base):

@@ -756,9 +756,10 @@ function addonSteps(port) {
     "Install Aria2 Integration, by baptistecdr, from Firefox Add-ons.",
     "In its settings add a server: host 127.0.0.1, port " + (whole(port, 65535) || 6800)
       + ", path /jsonrpc, and paste the secret.",
-    "Turn on Capture downloads, set the minimum file size to 100 MB, and exclude .torrent files "
-      + "so torrents stay with qBittorrent.",
-    "Let it access your data for all websites when it asks: that is how the download's cookies reach aria2."
+    "Turn on Capture downloads, pick that server under it, and add torrent to Exclude File Types "
+      + "so torrents stay with qBittorrent. Firefox's version has no size limit, so every download comes here.",
+    "Let it access your data for all websites when it asks: that is how the download's cookies reach aria2.",
+    "Ctrl+Shift+D in Firefox turns capture on and off; right-clicking a link offers Downloads with Aria2."
   ]
 }
 

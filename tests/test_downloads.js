@@ -438,6 +438,8 @@ test("turbo verbs and add-on steps", () => {
   assert.strictEqual(D.cleanVerb("rm"), "")
   assert.ok(D.addonSteps(6811)[1].indexOf("port 6811") > 0)
   assert.ok(D.addonSteps(0)[1].indexOf("port 6800") > 0)
+  // Firefox's add-on has no minimum file size, so no step may ask for one.
+  assert.ok(D.addonSteps(0).join(" ").indexOf("minimum") < 0)
   assert.ok(/^https:\/\/addons\.mozilla\.org\//.test(D.ADDON_URL))
 })
 

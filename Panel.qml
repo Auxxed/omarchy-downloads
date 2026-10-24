@@ -802,7 +802,7 @@ Panel {
                 textFormat: Text.PlainText
                 width: parent.width
                 wrapMode: Text.WordWrap
-                text: "Connect Firefox once. After that, files of 100 MB or more go to aria2 and smaller ones stay in Firefox."
+                text: "Connect Firefox once. After that, Firefox hands its downloads to aria2, and the big ones get tuned."
                 color: root.fg
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.bodySmall

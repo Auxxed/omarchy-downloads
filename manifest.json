@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "auxxed.downloads",
   "name": "Downloads",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "author": "Auxxed",
   "license": "MIT",
   "description": "Your download folder in the bar, newest first, with a safety glance on every file before anything runs: Safe-looking, Look first or Danger, worked out from the file's bytes (real type against its name, red flags in scripts, self-extracting installers, programs and path tricks inside archives, Office macros, PDF scripts), with the matching lines. Open, show in the folder, copy, move, trash, or drag a file out. It tells you when a download lands and how long it took. Turbo hands big Firefox downloads to aria2, which pulls each one over many connections and learns the best count for every site.",

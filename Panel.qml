@@ -436,7 +436,11 @@ Panel {
     dimmed: root.look.tone === "dim"
     onPressed: function(b) {
       if (b === Qt.RightButton) {
-        if (root.scan.dir.charAt(0) === "/") Quickshell.execDetached(["/usr/bin/xdg-open", root.scan.dir])
+        if (root.scan.dir.charAt(0) === "/") {
+          Quickshell.execDetached(["/usr/bin/xdg-open", root.scan.dir])
+          // Opening the folder is looking at the downloads: the count goes.
+          if (root.service) root.service.markSeen()
+        }
       } else root.toggle()
     }
   }
@@ -1648,8 +1652,10 @@ Panel {
       Text {
         textFormat: Text.PlainText
         width: parent.width
-        wrapMode: Text.WordWrap
-        text: (rowItem.f && rowItem.f.origin.url !== "" ? rowItem.f.origin.url + "\n" : "")
+        // A link has no spaces to wrap at: it breaks anywhere rather than
+        // run past the card.
+        wrapMode: Text.Wrap
+        text: (rowItem.f && rowItem.f.origin.url !== "" ? D.shortUrl(rowItem.f.origin.url, 160) + "\n" : "")
           + "A quick static check of its bytes, not an antivirus. Nothing was run."
         color: root.faint
         font.family: root.fontFamily

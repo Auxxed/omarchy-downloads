@@ -4,8 +4,8 @@ Your download folder in the Omarchy bar, newest first, with a **safety glance** 
 
 You download `Call of Duty Modern Warfare 4.sh` and wonder whether it's safe to run. The panel already says **Look first**: a YAD Simple Installer that unpacks programs from inside itself and runs them, with 74.3 GB packed inside that no check can see into, and an `eval` on lines 309 and 364. It came from a torrent in qBittorrent. You get that answer without running anything.
 
-- **Bar:** a tray glyph, dim at rest. It turns the accent colour, with a count, when downloads land, until you open the panel. It turns urgent (a shield) when a file rated **Danger** arrived in the last 24 hours. The tooltip lists the newest three with their verdicts. Left click opens the panel, right click opens the folder.
-- **Panel:** NEWEST, SAFETY, FOLDER and CLEANUP at a glance, then the files: an icon for the type, the name, size, how long it took to download, age and where it came from (the site's host, from the `user.xdg.origin.url` that Chromium and Brave set, with the full URL in the tooltip, or "torrent" for qBittorrent's downloads), and a verdict chip. Click a file for its safety sheet: every reason, the script lines behind each one with line numbers, and the actions.
+- **Bar:** a tray glyph, dim at rest. It turns the accent colour, with a count, when downloads land, until you open the panel or the folder, or a day has passed. It turns urgent (a shield) when a file rated **Danger** arrived in the last 24 hours. The tooltip lists the newest three with their verdicts. Left click opens the panel, right click opens the folder.
+- **Panel:** NEWEST, SAFETY, FOLDER and CLEANUP at a glance, then the files: an icon for the type, the name, size, how long it took to download, age and where it came from (the site's host, from the `user.xdg.origin.url` that Chromium and Brave set, with the link in the tooltip (a long one shortened in the middle), or "torrent" for qBittorrent's downloads), and a verdict chip. Click a file for its safety sheet: every reason, the script lines behind each one with line numbers, and the actions.
 - **Actions:** Open, Show in folder, Copy path, Copy file (`text/uri-list`, to paste into a file manager or chat), Move to `~/Work` (or the Pictures, Videos, Music or Documents folder for that type), and Trash (two presses; it goes to the desktop Trash through `gio trash`, so it can be restored). You can also drag a row into any window to hand the file over.
 - **Opening never runs anything.** Scripts and launchers open as text in `less -L` (no LESSOPEN preprocessor). Programs, packages, files with the executable bit and anything rated Danger are never opened from the panel.
 - **Tells you when a download lands:** "Downloaded: name · 1.2 GB", with the verdict when it isn't Safe-looking and how long it took. Partial downloads (`.crdownload`, `.part` with Firefox's placeholder, `.download`, `.!qB`, aria2's) wait until they finish.
@@ -24,7 +24,7 @@ Every file gets **Safe-looking**, **Look first** or **Danger**, with its reasons
 | Scripts: `sudo`, `eval`, `chmod +x`, more downloads, cron/systemd/autostart persistence, writes to `~/.bashrc` and friends, `LD_PRELOAD`, `base64 -d`, netcat, writes under `/etc`, a firewall turned off, history wiped, bare IP addresses, very long lines | Look first |
 | Self-extracting installers (Makeself, YAD Simple Installer, MojoSetup, `__ARCHIVE__`): the size packed inside and what it starts with | Look first |
 | Native programs: ELF (with the architecture), AppImage, Windows programs and installers (NSIS, Inno Setup), Windows shortcuts, `.desktop` launchers (with their Exec line), packages | Look first |
-| Archives (zip, tar, tar.gz/xz/bz2/zst): entries that would land outside the folder (`../`, absolute paths), links out of the archive, programs inside, password protection, bombs | Danger / Look first |
+| Archives (zip, tar, tar.gz/xz/bz2/zst): entries that would land outside the folder (`../`, absolute paths), links out of the archive, programs inside (a `.bin` counts only when it is marked runnable), password protection, bombs | Danger / Look first |
 | Office files with macros (`vbaProject.bin`, OLE VBA), remote templates; PDFs with `/JavaScript` or `/Launch` (also inside compressed streams) | Look first |
 | The executable bit set on a download | Look first |
 
@@ -83,7 +83,7 @@ The add-on cancels Firefox's copy before handing a download over, so keep aria2 
 
 ```
 omarchy-shell downloads open | close | toggle
-omarchy-shell downloads status          # JSON: items, new, look/danger counts, downloading, old, newest five (with tookSeconds when timed)
+omarchy-shell downloads status          # JSON: items, new (the bar's count), look/danger counts, downloading, old, newest five (with tookSeconds when timed)
 omarchy-shell downloads check <path>    # JSON: the verdict with reasons and lines
 omarchy-shell downloads turbo           # JSON: Turbo's stage, speed, sites learned, each download and its tuning
 ```

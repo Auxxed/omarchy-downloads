@@ -103,6 +103,19 @@ test("origin tooltip carries the full URL or the torrent", () => {
   assert.strictEqual(D.originTip(file()), "")
 })
 
+test("a long link is shortened in the middle, so a tooltip never runs off the screen", () => {
+  const url = "https://tunnel5.example.uk/download/ag1." + "eyJhcyI6NzkyMiwiYyI6".repeat(14) + "-LXU2"
+  const short = D.shortUrl(url)
+  assert.strictEqual(short.length, 96)
+  assert.ok(short.startsWith("https://tunnel5.example.uk/download/ag1.eyJ"))
+  assert.ok(short.endsWith("-LXU2"))
+  assert.strictEqual(D.shortUrl("https://a.example/x.zip"), "https://a.example/x.zip")
+  assert.strictEqual(D.shortUrl(undefined), "")
+  const tip = D.originTip(file({ origin: { url: url, referrer: url } }))
+  assert.strictEqual(tip.split("\n").length, 2)
+  assert.ok(tip.split("\n").every(line => line.length <= 96), tip)
+})
+
 // ----------------------------------------------------------------- sorting
 
 test("newest first, ties by name, and it never mutates the input", () => {
@@ -169,6 +182,20 @@ test("bar: dim at rest, accent with a count for new, urgent for a fresh danger",
   const stale = D.barState(scan([file({ verdict: "danger", mtime: NOW - 3 * DAY, arrived: NOW - 3 * DAY })]), NOW, true)
   assert.strictEqual(stale.tone, "dim")
   assert.strictEqual(D.barState(D.emptyScan(), NOW, true).tone, "dim")
+})
+
+test("the bar's count lets go after a day, even if the panel was never opened", () => {
+  const weeksAgo = NOW - 17 * DAY
+  const files = [file({ arrived: NOW - 2 * DAY }), file({ name: "b", arrived: NOW - 3 * DAY }), file({ name: "c", arrived: NOW - HOUR })]
+  assert.strictEqual(D.newCount(files, weeksAgo), 3)
+  assert.strictEqual(D.freshCount(files, weeksAgo, NOW), 1)
+  assert.strictEqual(D.barState(scan(files, { seenAt: weeksAgo }), NOW, true).text, "1")
+  const old = D.barState(scan(files.slice(0, 2), { seenAt: weeksAgo }), NOW, true)
+  assert.deepStrictEqual([old.tone, old.text], ["dim", ""])
+  assert.ok(!/new/.test(D.tooltip(scan(files.slice(0, 2), { seenAt: weeksAgo }), NOW)))
+  assert.strictEqual(D.statusJson(scan(files, { seenAt: weeksAgo }), NOW, weeksAgo).newCount, 1)
+  // The panel's New filter still lists everything since the last open.
+  assert.strictEqual(D.filterRows(files, "new", weeksAgo, NOW, 30).length, 3)
 })
 
 test("tooltip lists the newest three with their verdicts, plain", () => {

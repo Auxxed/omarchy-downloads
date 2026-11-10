@@ -273,6 +273,15 @@ function newCount(files, seenAt) {
   return n
 }
 
+// What the bar counts: new since you last looked, and no older than a day.
+// A count that stays lit for weeks stops meaning anything.
+function freshCount(files, seenAt, now) {
+  var n = 0
+  var cut = Number(now) - DAY
+  for (var i = 0; files && i < files.length; i++) if (isNew(files[i], seenAt) && files[i].arrived > cut) n++
+  return n
+}
+
 function countVerdict(files, verdict) {
   var n = 0
   for (var i = 0; files && i < files.length; i++) if (files[i].verdict === verdict) n++
@@ -326,12 +335,23 @@ function originText(f) {
   return f.origin.host || f.origin.referrerHost || ""
 }
 
-// The long form for a tooltip: the full URL or the torrent's name.
+// A link short enough to read on one line: a long one keeps its start (the
+// site and where the path begins) and its end. Download links are often a
+// few hundred characters of token, which no tooltip or sheet can wrap.
+function shortUrl(url, limit) {
+  var s = String(url === undefined || url === null ? "" : url)
+  var max = Math.max(16, limit || 96)
+  if (s.length <= max) return s
+  var tail = Math.floor(max / 4)
+  return s.slice(0, max - tail - 1) + "…" + s.slice(s.length - tail)
+}
+
+// The long form for a tooltip: the link or the torrent's name.
 function originTip(f) {
   if (!f || !f.origin) return ""
   if (f.origin.torrent) return "From qBittorrent: " + f.origin.torrent
-  if (f.origin.url) return f.origin.url + (f.origin.referrer ? "\nvia " + f.origin.referrer : "")
-  if (f.origin.referrer) return "via " + f.origin.referrer
+  if (f.origin.url) return shortUrl(f.origin.url) + (f.origin.referrer ? "\nvia " + shortUrl(f.origin.referrer, 92) : "")
+  if (f.origin.referrer) return "via " + shortUrl(f.origin.referrer, 92)
   return ""
 }
 
@@ -434,7 +454,7 @@ function barState(scan, now, showCount, turbo) {
   if (recentDanger(files, now)) return { glyph: GLYPH.shieldAlert, text: "", tone: "urgent" }
   if (turbo && turboFailed(turbo)) return { glyph: GLYPH.turbo, text: "", tone: "urgent" }
   if (turbo && turboActive(turbo) > 0) return { glyph: GLYPH.turbo, text: barRate(turbo.speed), tone: "accent" }
-  var n = scan && scan.ok ? newCount(files, scan.seenAt) : 0
+  var n = scan && scan.ok ? freshCount(files, scan.seenAt, now) : 0
   if (n > 0) return { glyph: GLYPH.tray, text: showCount ? String(n) : "", tone: "accent" }
   if (scan && scan.ok && scan.partials > 0) return { glyph: GLYPH.tray, text: "", tone: "fg" }
   return { glyph: GLYPH.tray, text: "", tone: "dim" }
@@ -452,7 +472,7 @@ function tooltip(scan, now, turbo) {
     }
   }
   if (turbo && turboFailed(turbo)) lines.push("Turbo · a download stopped; open to retry")
-  var n = newCount(scan.files, scan.seenAt)
+  var n = freshCount(scan.files, scan.seenAt, now)
   if (n > 0) lines[0] += " · " + n + " new"
   for (var i = 0; i < scan.files.length && i < 3; i++) {
     var f = scan.files[i]
@@ -529,7 +549,7 @@ function statusJson(scan, now, seenAt) {
     ok: !!(scan && scan.ok),
     folder: scan ? scan.dir : "",
     items: scan ? scan.total : 0,
-    newCount: newCount(files, seenAt),
+    newCount: freshCount(files, seenAt, now),
     danger: countVerdict(files, "danger"),
     look: countVerdict(files, "look"),
     downloading: scan ? scan.partials : 0,

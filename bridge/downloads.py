@@ -42,7 +42,7 @@ import zlib
 # plugin whenever it changes.
 sys.dont_write_bytecode = True
 
-ANALYZER = 5            # bump when the rules change: cached verdicts go stale
+ANALYZER = 6            # bump when the rules change: cached verdicts go stale
 HEAD_CAP = 2 << 20      # bytes read from the start of a file
 TAIL_CAP = 64 << 10     # and from its end
 TAR_CAP = 64 << 20      # compressed bytes a tar listing may read
@@ -92,6 +92,10 @@ for _cat, _names in {
 # document or media extension ("invoice.pdf.sh") is dressed up.
 RUNNABLE_EXT = set("exe msi bat cmd com scr ps1 vbs vbe wsf hta lnk jar appimage run bin desktop sh bash zsh py pl rb".split())
 DRESS_EXT = set(n for n, c in EXT.items() if c in ("image", "video", "audio", "document", "text"))
+# Inside an archive or a folder only the name is known, and a .bin there is
+# nearly always data (game tables, firmware, caches), not a program. One
+# with the executable bit set, or with a program's first bytes, still counts.
+MEMBER_RUNNABLE_EXT = RUNNABLE_EXT - {"bin"}
 
 # What each extension's bytes should look like; only checked when the real
 # type is known.
@@ -822,8 +826,8 @@ def entry_flags(rep, names, exec_names, links, total, encrypted, what):
 
 
 def runnable_name(name):
-    e = ext_of(name)
-    return e in RUNNABLE_EXT
+    """A name inside an archive or folder that runs when opened."""
+    return ext_of(name) in MEMBER_RUNNABLE_EXT
 
 
 def dressed_up(name):

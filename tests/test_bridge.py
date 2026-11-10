@@ -260,8 +260,29 @@ class Archives(Base):
                                                    ("game/data.bin", b"x", 0o100644),
                                                    ("readme.txt", b"x", 0o100644)]))
         self.assertEqual(r["verdict"], "look")
-        self.assertTrue(r["summary"].startswith("2 programs inside: run.sh, data.bin"))
+        self.assertEqual(r["summary"], "1 program inside: run.sh")
         self.assertEqual(r["top"], ["game", "readme.txt"])
+
+    def test_bin_data_inside_is_not_a_program_unless_it_is_runnable(self):
+        # A game's zip: .bin tables are data, the launcher and the exe are not.
+        r = self.check("game.zip", self.zip_bytes([("Run Me!.bat", b"@echo off", 0o100644),
+                                                   ("Game/Engine/Content/Renderer/TessellationTable.bin", b"\x00", 0o100644),
+                                                   ("Game/Binaries/Win64/Game.exe", b"MZ", 0o100644),
+                                                   ("Game/installer.bin", b"\x7fELF", 0o100755)]))
+        self.assertEqual(r["summary"], "3 programs inside: Run Me!.bat, Game.exe, installer.bin")
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            for name, mode in (("fw/table.bin", 0o644), ("fw/flash.sh", 0o644)):
+                info = tarfile.TarInfo(name)
+                info.size, info.mode = 1, mode
+                tf.addfile(info, io.BytesIO(b"x"))
+        self.assertEqual(self.check("fw.tar", buf.getvalue())["summary"], "1 program inside: flash.sh")
+        folder = os.path.join(self.dir, "Unpacked")
+        os.mkdir(folder)
+        for name, data in (("table.bin", b"\x00\x01\x02\x03"), ("tool.bin", ELF64), ("go.sh", b"echo hi")):
+            with open(os.path.join(folder, name), "wb") as fh:
+                fh.write(data)
+        self.assertEqual(self.check("Unpacked")["summary"], "2 programs inside: go.sh, tool.bin")
 
     def test_plain_zip_is_safe(self):
         r = self.check("photos.zip", self.zip_bytes([("a.jpg", b"x", 0o100644), ("b.jpg", b"x", 0o100644)]))
@@ -587,6 +608,17 @@ class Commands(Base):
     def test_usage(self):
         r = self.run_bridge("explode")
         self.assertFalse(r["ok"])
+
+    def test_an_empty_dir_argument_means_the_xdg_folder(self):
+        # The Service always passes --dir, with an empty value until a folder
+        # is set in Settings: `downloads.py --dir "" --old-days 30 watch`.
+        self.assertEqual(dl.resolve_dir(""), os.path.realpath(self.dir))
+        path = self.put("notes.txt", b"hello")
+        proc = subprocess.run(["/usr/bin/python3", "-I", "-S", str(BRIDGE), "--dir", "", "--old-days", "30", "check", path],
+                              capture_output=True, text=True, timeout=30, env=dict(os.environ))
+        r = json.loads(proc.stdout)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["path"], os.path.realpath(path))
 
 
 class Watcher(Base):

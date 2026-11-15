@@ -474,6 +474,20 @@ class Watching(Base):
         self.assertEqual(fake.globals["dir"], self.dir)
         self.assertIn("Firefox/158.0", fake.globals["user-agent"])
 
+    def test_the_user_agent_is_set_in_the_first_minute_after_boot(self):
+        # time.monotonic() counts from boot, so it is under 60 on a machine
+        # (or a CI runner) that has only just started.
+        fake = self.running()
+        real, started = tb.time.monotonic, tb.time.monotonic()
+        tb.time.monotonic = lambda: real() - started + 5.0
+        try:
+            w = tb.Watch()
+            w.command("dir " + self.dir)
+            w.poll()
+        finally:
+            tb.time.monotonic = real
+        self.assertIn("Firefox/158.0", fake.globals["user-agent"])
+
     def test_the_file_is_tagged_with_where_it_came_from(self):
         fake = self.running()
         part = self.put("game.rar")

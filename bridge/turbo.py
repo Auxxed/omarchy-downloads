@@ -637,7 +637,7 @@ class Watch:
         saved = load_json(tracks_path()).get("tracks")
         self.tuner = Tuner(hosts if isinstance(hosts, dict) else {},
                            {g: v for g, v in saved.items() if GID_RE.fullmatch(g)} if isinstance(saved, dict) else {})
-        self.ua, self.ua_at = "", 0.0
+        self.ua, self.ua_at = "", None   # None: not read yet (the clock counts from boot)
         flags = load_json(flags_path())
         self.addon_seen = flags.get("addonSeen") is True
         self.meta = {}              # gid -> {level, referer, tagged}
@@ -656,7 +656,7 @@ class Watch:
     def sync_globals(self):
         """aria2's default folder and User-Agent follow the panel's folder
         and the installed Firefox."""
-        if time.monotonic() - self.ua_at > 60:
+        if self.ua_at is None or time.monotonic() - self.ua_at > 60:
             self.ua, self.ua_at = firefox_ua(), time.monotonic()
         want = (self.folder, self.ua)
         if self.synced == want:

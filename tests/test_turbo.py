@@ -635,18 +635,18 @@ class Watching(Base):
 class Process(Base):
     def run_watch(self, lines):
         """Sends the lines, waits for the first answer, then closes stdin."""
-        proc = subprocess.Popen(["/usr/bin/python3", "-I", "-S", str(BRIDGE), "watch"], stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(os.environ))
-        proc.stdin.write("".join(line + "\n" for line in lines).encode())
-        proc.stdin.flush()
-        ready, _, _ = select.select([proc.stdout], [], [], 15)
-        first = proc.stdout.readline() if ready else b""
-        proc.stdin.close()
-        rest = proc.stdout.read()
-        err = proc.stderr.read()
-        proc.wait(timeout=15)
-        self.assertEqual(proc.returncode, 0, err.decode())
-        return [json.loads(line) for line in (first + rest).decode().splitlines() if line.strip()]
+        with subprocess.Popen(["/usr/bin/python3", "-I", "-S", str(BRIDGE), "watch"], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(os.environ)) as proc:
+            proc.stdin.write("".join(line + "\n" for line in lines).encode())
+            proc.stdin.flush()
+            ready, _, _ = select.select([proc.stdout], [], [], 15)
+            first = proc.stdout.readline() if ready else b""
+            proc.stdin.close()
+            rest = proc.stdout.read()
+            err = proc.stderr.read()
+            proc.wait(timeout=15)
+            self.assertEqual(proc.returncode, 0, err.decode())
+            return [json.loads(line) for line in (first + rest).decode().splitlines() if line.strip()]
 
     def test_watch_answers_and_exits_when_stdin_closes(self):
         fake = self.running()

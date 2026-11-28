@@ -3,6 +3,7 @@ import QtQuick.Controls
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Downloads.js" as D
 
@@ -25,15 +26,15 @@ Panel {
     if (service && !service.owner) service.owner = root
   }
 
-  readonly property color fg: bar ? bar.foreground : Color.foreground
+  readonly property color fg: bar ? bar.foreground : Commons.Color.foreground
   readonly property color dim: Qt.darker(fg, 1.45)
   readonly property color faint: Qt.darker(fg, 2.2)
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
   function toneColor(tone) {
     if (tone === "urgent") return root.urgent
-    if (tone === "accent") return Color.accent
+    if (tone === "accent") return Commons.Color.accent
     if (tone === "fg") return root.fg
     return root.dim
   }
@@ -93,7 +94,7 @@ Panel {
   readonly property double seenAt: opened ? openedSeenAt : scan.seenAt
 
   readonly property var look: D.barState(scan, now, showCount, turboOn ? turbo : null)
-  readonly property string barText: look.glyph + (look.text !== "" ? " " + look.text : "")
+  readonly property string barText: look.glyph + (look.text !== "" && !(bar && bar.vertical) ? " " + look.text : "")
   readonly property string tooltip: ready ? D.tooltip(scan, now, turboOn ? turbo : null) : "Downloads"
   readonly property string statusLine: !ready ? "Starting" : D.statusLine(scan, now)
 
@@ -156,7 +157,7 @@ Panel {
   Timer {
     id: toastTimer
     interval: 2500
-    onTriggered: root.toast = ""
+    onTriggered: if (root) root.toast = ""
   }
 
   function expand(f) {
@@ -219,7 +220,7 @@ Panel {
   Timer {
     id: trashTimer
     interval: 4000
-    onTriggered: root.trashArmed = ""
+    onTriggered: if (root) root.trashArmed = ""
   }
 
   function trashFile(f) {
@@ -239,7 +240,7 @@ Panel {
   Timer {
     id: turboArmTimer
     interval: 4000
-    onTriggered: root.turboArmed = ""
+    onTriggered: if (root) root.turboArmed = ""
   }
 
   function turboDo(verb, d) {
@@ -298,7 +299,7 @@ Panel {
   function scrollIntoView(item) {
     if (!panelFlick || !item) return
     Qt.callLater(function() {
-      if (!item || !panelFlick) return
+      if (!root || !item || !panelFlick) return
       var margin = Style.space(8)
       var top = item.mapToItem(panelFlick.contentItem, 0, 0).y
       var bottom = top + item.height
@@ -352,7 +353,7 @@ Panel {
       trashArmed = ""
       turboArmed = ""
       if (panelFlick) panelFlick.contentY = 0
-      Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+      Qt.callLater(function() { if (root && root.opened && keyCatcher) keyCatcher.forceActiveFocus() })
     } else {
       dragging = false
     }
@@ -361,14 +362,22 @@ Panel {
     claim()
     pushSettings()
   }
-  Component.onDestruction: if (service && service.owner === root) service.owner = null
+  Component.onDestruction: {
+    toastTimer.stop()
+    trashTimer.stop()
+    turboArmTimer.stop()
+    if (service) {
+      if (opened) service.watching = false
+      if (service.owner === root) service.owner = null
+    }
+  }
 
   Connections {
     target: root.service
     ignoreUnknownSignals: true
     // Deferred so a leader leaving during shell teardown never builds a new
     // IpcHandler mid-destruction.
-    function onOwnerChanged() { Qt.callLater(root.claim) }
+    function onOwnerChanged() { Qt.callLater(function() { if (root) root.claim() }) }
     function onArrived(rows) {
       if (!root.leader || !root.notifyDone || !rows || rows.length === 0) return
       root.sendNotice(D.arrivalNotice(rows))
@@ -432,7 +441,7 @@ Panel {
     tooltipText: root.tooltip
     useActiveColor: true
     active: root.look.tone === "accent" || root.look.tone === "urgent"
-    activeColor: root.look.tone === "urgent" ? root.urgent : Color.accent
+    activeColor: root.look.tone === "urgent" ? root.urgent : Commons.Color.accent
     dimmed: root.look.tone === "dim"
     onPressed: function(b) {
       if (b === Qt.RightButton) {
@@ -519,18 +528,18 @@ Panel {
               anchors.left: parent.left
               anchors.verticalCenter: parent.verticalCenter
               text: root.look.glyph
-              color: root.look.tone === "urgent" ? root.urgent : (root.look.tone === "accent" ? Color.accent : root.fg)
+              color: root.look.tone === "urgent" ? root.urgent : (root.look.tone === "accent" ? Commons.Color.accent : root.fg)
               opacity: root.ready && root.scan.ok ? 1 : 0.45
               font.family: root.fontFamily
               font.pixelSize: Style.font.display + Style.space(4)
-              Behavior on color { ColorAnimation { duration: 180 } }
+              Behavior on color { ColorAnimation { duration: Style.duration(180) } }
             }
 
             ToggleSwitch {
               id: notifySwitch
               checked: root.notifyDone
               foreground: root.fg
-              accent: Color.accent
+              accent: Commons.Color.accent
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
               onToggled: root.persist({ notify: !root.notifyDone })
@@ -700,7 +709,7 @@ Panel {
                 elide: Text.ElideRight
                 text: D.turboLine(root.turbo).toUpperCase()
                 color: root.turboStage === "stopped" || D.turboFailed(root.turbo) ? root.urgent
-                  : (D.turboActive(root.turbo) > 0 ? Color.accent : root.dim)
+                  : (D.turboActive(root.turbo) > 0 ? Commons.Color.accent : root.dim)
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
                 font.bold: true
@@ -1077,7 +1086,7 @@ Panel {
                 from: 1
                 to: 3650
                 foreground: root.fg
-                accent: Color.accent
+                accent: Commons.Color.accent
                 fontFamily: root.fontFamily
                 onModified: function(value) { if (value >= 1 && value <= 3650) root.persist({ oldDays: value }) }
               }
@@ -1186,7 +1195,7 @@ Panel {
   component OptionToggle: Toggle {
     width: parent ? parent.width : implicitWidth
     foreground: root.fg
-    accent: Color.accent
+    accent: Commons.Color.accent
     fontFamily: root.fontFamily
     titleSize: Style.font.body
   }
@@ -1230,7 +1239,7 @@ Panel {
       text: sf.current
       placeholderText: sf.placeholder
       foreground: root.fg
-      accent: Color.accent
+      accent: Commons.Color.accent
       font.family: root.fontFamily
       font.pixelSize: Style.font.bodySmall
       onAccepted: sf.commit()
@@ -1284,7 +1293,7 @@ Panel {
     readonly property bool armed: !!d && root.turboArmed === d.gid
     readonly property string status: d ? d.status : ""
     readonly property string tune: D.tuneText(d)
-    readonly property color tone: status === "error" ? root.urgent : (status === "active" ? Color.accent : root.dim)
+    readonly property color tone: status === "error" ? root.urgent : (status === "active" ? Commons.Color.accent : root.dim)
 
     implicitHeight: trColumn.implicitHeight
 
@@ -1335,7 +1344,7 @@ Panel {
           height: parent.height
           radius: height / 2
           color: tr.tone
-          Behavior on width { NumberAnimation { duration: 400 } }
+          Behavior on width { NumberAnimation { duration: Style.duration(260) } }
         }
       }
 
@@ -1477,7 +1486,7 @@ Panel {
         width: Style.space(20)
         horizontalAlignment: Text.AlignHCenter
         text: rowItem.f ? D.iconFor(rowItem.f) : ""
-        color: rowItem.f && rowItem.f.verdict !== "safe" ? rowItem.tone : (rowItem.fresh ? Color.accent : root.dim)
+        color: rowItem.f && rowItem.f.verdict !== "safe" ? rowItem.tone : (rowItem.fresh ? Commons.Color.accent : root.dim)
         font.family: root.fontFamily
         font.pixelSize: Style.font.icon
       }
@@ -1597,7 +1606,7 @@ Panel {
               height: width
               radius: width / 2
               y: Math.max(0, Math.round(reasonText.font.pixelSize * 0.7 - width / 2))
-              color: modelData.level === "danger" ? root.urgent : (modelData.level === "caution" ? Color.accent : root.faint)
+              color: modelData.level === "danger" ? root.urgent : (modelData.level === "caution" ? Commons.Color.accent : root.faint)
             }
 
             Text {

@@ -70,6 +70,7 @@ Item {
 
   // --------------------------------------------------------------- watcher
 
+  property bool stopping: false
   property int failures: 0
   property double startedAt: 0
 
@@ -98,7 +99,7 @@ Item {
   }
 
   function restartWatcher() {
-    if (!configured) return
+    if (stopping || !configured) return
     if (watcher.running) {
       root.restartPending = true
       watcher.signal(15)
@@ -116,13 +117,14 @@ Item {
     stdout: SplitParser {
       splitMarker: "\n"
       onRead: function(line) {
-        if (line.length > root.maxLine) return
+        if (!root || root.stopping || line.length > root.maxLine) return
         var msg = root.parse(line)
         if (msg) root.applyScan(msg)
       }
     }
-    onStarted: root.startedAt = Date.now()
+    onStarted: if (root) root.startedAt = Date.now()
     onExited: function(exitCode) {
+      if (!root || root.stopping) return
       if (root.restartPending) {
         root.restartPending = false
         root.failures = 0
@@ -142,7 +144,7 @@ Item {
   Timer {
     id: respawn
     repeat: false
-    onTriggered: if (root.configured && !watcher.running) watcher.running = true
+    onTriggered: if (root && !root.stopping && root.configured && !watcher.running) watcher.running = true
   }
 
   // Settings arrive from the leader; the first push starts the watcher.
@@ -154,10 +156,11 @@ Item {
   }
 
   Timer {
+    id: clockTimer
     interval: root.watching ? 15000 : 60000
     running: true
     repeat: true
-    onTriggered: root.now = Date.now()
+    onTriggered: if (root) root.now = Date.now()
   }
 
   onWatchingChanged: {
@@ -211,15 +214,18 @@ Item {
     stdout: SplitParser {
       splitMarker: ""
       onRead: function(chunk) {
+        if (!root) return
         if (root.checkBuf.length + chunk.length <= 1024 * 1024) root.checkBuf += chunk
         else checkProc.signal(15)
       }
     }
     onExited: function(exitCode) {
+      if (!root) return
       var result = D.cleanCheck(root.parse(root.checkBuf))
       var path = root.checkPath
       root.checkBuf = ""
       root.checkPath = ""
+      if (root.stopping) return
       root.storeCheck(path, result)
       root.checked(path, result)
       if (root.checkQueued !== "") {
@@ -232,9 +238,10 @@ Item {
 
   // A check stuck on a slow disk is stopped after 20 s.
   Timer {
+    id: checkDeadline
     interval: 20000
     running: checkProc.running
-    onTriggered: checkProc.signal(15)
+    onTriggered: if (checkProc && checkProc.running) checkProc.signal(15)
   }
 
   // --------------------------------------------------------------- actions
@@ -282,10 +289,11 @@ Item {
     stdout: SplitParser {
       splitMarker: ""
       onRead: function(chunk) {
-        if (root.actionBuf.length + chunk.length <= 65536) root.actionBuf += chunk
+        if (root && root.actionBuf.length + chunk.length <= 65536) root.actionBuf += chunk
       }
     }
     onExited: function(exitCode) {
+      if (!root) return
       var kind = root.action
       var ok, text
       if (kind === "trash") {
@@ -300,6 +308,7 @@ Item {
       root.busy = false
       root.action = ""
       root.actionTarget = ""
+      if (root.stopping) return
       if (ok) root.notice = text
       else root.lastError = text
       root.finished(ok, kind, text)
@@ -308,15 +317,17 @@ Item {
   }
 
   Timer {
+    id: actionDeadline
     interval: 120000
     running: actionProc.running
-    onTriggered: actionProc.signal(15)
+    onTriggered: if (actionProc && actionProc.running) actionProc.signal(15)
   }
 
   Timer {
+    id: noticeTimer
     interval: 5000
     running: root.notice !== ""
-    onTriggered: root.notice = ""
+    onTriggered: if (root) root.notice = ""
   }
 
   // ----------------------------------------------------------------- turbo
@@ -367,7 +378,7 @@ Item {
   }
 
   function startTurboWatcher() {
-    if (!configured || !turboOn || turboWatcher.running) return
+    if (stopping || !configured || !turboOn || turboWatcher.running) return
     turboRespawn.stop()
     turboWatcher.running = true
   }
@@ -390,18 +401,19 @@ Item {
     stdout: SplitParser {
       splitMarker: "\n"
       onRead: function(line) {
-        if (line.length > root.maxLine) return
+        if (!root || root.stopping || line.length > root.maxLine) return
         var msg = root.parse(line)
         if (msg) root.applyTurbo(msg)
       }
     }
     onStarted: {
+      if (!root) return
       root.turboStartedAt = Date.now()
       root.turboDir = ""
       root.syncTurboDir()
     }
     onExited: function(exitCode) {
-      if (!root.turboOn || !root.configured) return
+      if (!root || root.stopping || !root.turboOn || !root.configured) return
       if (Date.now() - root.turboStartedAt > 60000) root.turboFailures = 0
       root.turboFailures++
       turboRespawn.interval = D.backoff(root.turboFailures)
@@ -412,7 +424,7 @@ Item {
   Timer {
     id: turboRespawn
     repeat: false
-    onTriggered: root.startTurboWatcher()
+    onTriggered: if (root) root.startTurboWatcher()
   }
 
   // Setting up and starting aria2: one step at a time, stopping at the
@@ -460,17 +472,19 @@ Item {
     id: turboStep
     stdout: SplitParser {
       splitMarker: ""
-      onRead: function(chunk) { if (root.turboStepOut.length + chunk.length <= 65536) root.turboStepOut += chunk }
+      onRead: function(chunk) { if (root && root.turboStepOut.length + chunk.length <= 65536) root.turboStepOut += chunk }
     }
     stderr: SplitParser {
       splitMarker: "\n"
-      onRead: function(line) { if (root.turboStepErr === "") root.turboStepErr = D.plain(line, 200) }
+      onRead: function(line) { if (root && root.turboStepErr === "") root.turboStepErr = D.plain(line, 200) }
     }
     onExited: function(exitCode) {
+      if (!root) return
       var msg = root.parse(root.turboStepOut)
       var err = root.turboStepErr
       root.turboStepOut = ""
       root.turboStepErr = ""
+      if (root.stopping) return
       if (exitCode !== 0 || (msg && msg.ok === false)) {
         root.turboBusy = false
         root.turboSteps = []
@@ -491,9 +505,10 @@ Item {
   }
 
   Timer {
+    id: turboStepDeadline
     interval: 60000
     running: turboStep.running
-    onTriggered: turboStep.signal(15)
+    onTriggered: if (turboStep && turboStep.running) turboStep.signal(15)
   }
 
   // The RPC secret for the add-on: read by the bridge, handed to wl-copy
@@ -514,11 +529,13 @@ Item {
     command: root.turboBridge(["secret"])
     stdout: SplitParser {
       splitMarker: ""
-      onRead: function(chunk) { if (root.secretBuf.length + chunk.length <= 4096) root.secretBuf += chunk }
+      onRead: function(chunk) { if (root && root.secretBuf.length + chunk.length <= 4096) root.secretBuf += chunk }
     }
     onExited: function(exitCode) {
+      if (!root) return
       var msg = root.parse(root.secretBuf)
       root.secretBuf = ""
+      if (root.stopping) return
       if (!msg || msg.ok !== true || !/^[A-Za-z0-9_-]{24,128}$/.test(String(msg.secret))) {
         root.lastError = "Set up Turbo first"
         return
@@ -533,14 +550,32 @@ Item {
     command: ["/usr/bin/wl-copy"]
     stdinEnabled: true
     onStarted: {
+      if (!root) return
       write(root.pendingCopy)
       root.pendingCopy = ""
       stdinEnabled = false
     }
     onExited: function(exitCode) {
       stdinEnabled = true
+      if (!root || root.stopping) return
       if (exitCode === 0) root.notice = "Secret copied. Paste it into the add-on's server settings."
       else root.lastError = "Could not copy the secret"
     }
+  }
+
+  Component.onDestruction: {
+    stopping = true
+    respawn.stop()
+    clockTimer.stop()
+    checkDeadline.stop()
+    actionDeadline.stop()
+    noticeTimer.stop()
+    turboRespawn.stop()
+    turboStepDeadline.stop()
+    if (watcher.running) watcher.signal(15)
+    if (turboWatcher.running) turboWatcher.signal(15)
+    if (checkProc.running) checkProc.signal(15)
+    if (secretProc.running) secretProc.signal(15)
+    if (copyProc.running) copyProc.signal(15)
   }
 }

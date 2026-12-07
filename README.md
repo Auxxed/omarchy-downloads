@@ -1,4 +1,24 @@
-# Downloads for Omarchy
+# Downloads Safety Glance (for Linux & Omarchy)
+
+**Static byte-level safety inspection for your Downloads folder + optional aria2 Turbo downloads — catch spoofed binaries, curl-pipe-sh scripts, zip-slip archives, PDF JavaScript, and Office macros before anything runs.**
+
+Website: **https://auxxed.github.io/omarchy-downloads/**
+
+Works on **any Linux desktop** via the standalone `bin/downloads-cli` scanner & Waybar helper (pure Python stdlib, zero pip packages), AND as a full drag-and-drop bar panel for [Omarchy](https://omarchy.org/).
+
+### Standalone Linux / Waybar Quick Start
+
+```bash
+git clone https://github.com/Auxxed/omarchy-downloads.git
+cd omarchy-downloads
+
+./bin/downloads-cli scan ~/Downloads/installer.sh   # inspect any file safely (exit 3 on Danger)
+./bin/downloads-cli status                          # audit recent ~/Downloads
+./bin/downloads-cli status --waybar                 # Waybar JSON {text, tooltip, class}
+./bin/downloads-cli turbo status                    # check local aria2 Turbo daemon
+```
+
+---
 
 Your download folder in the Omarchy bar, newest first, with a **safety glance** on every file before anything runs.
 

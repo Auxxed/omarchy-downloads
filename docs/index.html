@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Downloads Safety Glance &amp; Turbo — Linux Download Inspector</title>
+<meta name="description" content="Statically inspect downloaded scripts, archives, installers, PDFs, and binaries on Linux before running them — plus aria2 Turbo acceleration, Waybar JSON, and an Omarchy bar panel.">
+<style>
+  :root {
+    --bg: #0b0d13;
+    --surface: #141824;
+    --surface-2: #1c2233;
+    --border: rgba(255,255,255,.09);
+    --text: #eef2fa;
+    --muted: #95a1ba;
+    --rose: #fb7185;
+    --amber: #fbbf24;
+    --green: #4ade80;
+    --blue: #60a5fa;
+    --radius: 16px;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    background:
+      radial-gradient(950px 500px at 80% -10%, rgba(251,113,133,.14), transparent 60%),
+      radial-gradient(800px 460px at 14% 12%, rgba(96,165,250,.13), transparent 60%),
+      var(--bg);
+    color: var(--text);
+    line-height: 1.6;
+  }
+  a { color: var(--blue); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 22px 0; border-bottom: 1px solid var(--border); }
+  .brand { font-weight: 800; font-size: 1.06rem; color: var(--text); display: flex; align-items: center; gap: 10px; }
+  .shield { width: 12px; height: 14px; border-radius: 3px 3px 7px 7px; background: linear-gradient(135deg, var(--green), var(--blue)); box-shadow: 0 0 12px rgba(74,222,128,.45); }
+  nav { display: flex; gap: 22px; align-items: center; font-size: 0.94rem; }
+  nav a { color: var(--muted); }
+  nav a:hover { color: var(--text); text-decoration: none; }
+  .btn { display: inline-flex; align-items: center; gap: 8px; padding: 11px 18px; border-radius: 10px; font-weight: 600; font-size: 0.94rem; border: 1px solid var(--border); background: var(--surface); color: var(--text); cursor: pointer; }
+  .btn.primary { background: linear-gradient(135deg, #3b82f6, #8b5cf6); border: none; color: #fff; }
+  .hero { display: grid; grid-template-columns: 1.08fr 0.92fr; gap: 42px; align-items: center; padding: 64px 0 48px; }
+  .pill { display: inline-flex; align-items: center; gap: 8px; padding: 5px 12px; border-radius: 999px; background: rgba(96,165,250,.13); border: 1px solid rgba(96,165,250,.3); color: var(--blue); font-size: 0.82rem; font-weight: 600; margin-bottom: 18px; }
+  h1 { font-size: clamp(2.1rem, 4.1vw, 3.2rem); line-height: 1.08; letter-spacing: -0.03em; margin: 0 0 18px; }
+  .lead { font-size: 1.06rem; color: var(--muted); margin: 0 0 26px; max-width: 56ch; }
+  .actions { display: flex; flex-wrap: wrap; gap: 12px; }
+  .panel-mock { background: var(--surface); border: 1px solid var(--border); border-radius: 20px; padding: 18px; box-shadow: 0 26px 65px rgba(0,0,0,.6); }
+  .row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px; border-radius: 12px; background: rgba(255,255,255,.03); border: 1px solid var(--border); margin-bottom: 10px; }
+  .row:last-child { margin-bottom: 0; }
+  .row strong { display: block; font-size: 0.92rem; }
+  .row small { color: var(--muted); font-size: 0.78rem; }
+  .chip { padding: 4px 10px; border-radius: 999px; font-size: 0.74rem; font-weight: 700; white-space: nowrap; }
+  .chip.safe { background: rgba(74,222,128,.14); color: var(--green); }
+  .chip.look { background: rgba(251,191,36,.15); color: var(--amber); }
+  .chip.danger { background: rgba(251,113,133,.18); color: var(--rose); }
+  section { padding: 44px 0; }
+  h2 { font-size: 1.75rem; letter-spacing: -0.02em; margin: 0 0 12px; }
+  .sub { color: var(--muted); margin: 0 0 26px; max-width: 66ch; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 18px; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 22px; }
+  .card h3 { margin: 0 0 8px; font-size: 1.05rem; }
+  .card p { margin: 0; color: var(--muted); font-size: 0.94rem; }
+  .tag { display: inline-block; font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: var(--blue); margin-bottom: 8px; }
+  .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+  .tab { padding: 8px 14px; border-radius: 10px; border: 1px solid var(--border); background: var(--surface); color: var(--muted); font-weight: 600; cursor: pointer; }
+  .tab.active { background: rgba(96,165,250,.16); border-color: rgba(96,165,250,.5); color: var(--blue); }
+  .pane { display: none; }
+  .pane.active { display: block; }
+  pre { background: #06080c; border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; overflow-x: auto; font-size: 0.88rem; position: relative; }
+  code { font-family: "JetBrains Mono", "Fira Code", ui-monospace, monospace; }
+  .copy-btn { position: absolute; top: 10px; right: 10px; font-size: 0.76rem; padding: 5px 10px; background: var(--surface-2); color: var(--text); border: 1px solid var(--border); border-radius: 8px; cursor: pointer; }
+  footer { border-top: 1px solid var(--border); padding: 30px 0 46px; color: var(--muted); font-size: 0.88rem; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+  @media (max-width: 860px) { .hero { grid-template-columns: 1fr; padding-top: 38px; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <a class="brand" href="#"><span class="shield"></span>Downloads Safety Glance</a>
+    <nav>
+      <a href="#checks">What It Catches</a>
+      <a href="#install">Install</a>
+      <a class="btn" href="https://github.com/Auxxed/omarchy-downloads">GitHub</a>
+    </nav>
+  </header>
+
+  <section class="hero">
+    <div>
+      <div class="pill">Static Byte Inspection · Zero Execution · aria2 Turbo</div>
+      <h1>Know what's inside a download before you ever run it.</h1>
+      <p class="lead">
+        Inspects downloaded scripts, self-extracting installers, archives, PDFs, Office documents, and binaries from raw bytes alone — flagging spoofed extensions, zip-slip paths, curl-pipe-sh, reverse shells, and macros with line numbers. Works as a standalone Linux CLI, Waybar module, or Omarchy bar panel.
+      </p>
+      <div class="actions">
+        <a class="btn primary" href="#install">Use on Any Linux</a>
+        <a class="btn" href="https://github.com/Auxxed/omarchy-downloads">View on GitHub</a>
+      </div>
+    </div>
+    <div class="panel-mock" aria-hidden="true">
+      <div class="row">
+        <div><strong>invoice_final.pdf.sh</strong><small>Magic bytes: bash script · curl | sh on line 14</small></div>
+        <span class="chip danger">Danger</span>
+      </div>
+      <div class="row">
+        <div><strong>GameInstaller.sh</strong><small>Self-extracting YAD archive · eval on lines 309, 364</small></div>
+        <span class="chip look">Look first</span>
+      </div>
+      <div class="row">
+        <div><strong>release-pack.tar.gz</strong><small>Archive lists ../escape path traversal entry</small></div>
+        <span class="chip danger">Danger</span>
+      </div>
+      <div class="row">
+        <div><strong>manual-v2.pdf</strong><small>3.4 MB · took 2s · origin: docs.example.org</small></div>
+        <span class="chip safe">Safe-looking</span>
+      </div>
+    </div>
+  </section>
+
+  <section id="checks">
+    <h2>What the Static Inspector Catches</h2>
+    <p class="sub">Reads at most the first 2 MiB and last 64 KiB, inspects archive headers without extracting, and never executes or imports untrusted files.</p>
+    <div class="grid">
+      <div class="card">
+        <div class="tag">Spoofing &amp; Bidi</div>
+        <h3>Magic-Byte Mismatches</h3>
+        <p>Flags a <code>.mp4</code> that is actually an ELF binary, double extensions like <code>invoice.pdf.sh</code>, and hidden Unicode bidi/RTL override characters.</p>
+      </div>
+      <div class="card">
+        <div class="tag">Shell Scripts</div>
+        <h3>Line-Numbered Script Audit</h3>
+        <p>Highlights <code>curl | sh</code>, <code>base64 -d | sh</code>, reverse shells, <code>eval</code>, persistence hooks (<code>~/.bashrc</code>, cron, systemd), and <code>sudo</code> with exact line numbers.</p>
+      </div>
+      <div class="card">
+        <div class="tag">Archives &amp; Docs</div>
+        <h3>Zip-Slip, Bombs &amp; Macros</h3>
+        <p>Detects <code>../</code> path traversal, symlink escapes, decompression bombs, Office VBA macros, and PDF <code>/JavaScript</code> or <code>/Launch</code> actions.</p>
+      </div>
+      <div class="card">
+        <div class="tag">Speed</div>
+        <h3>Built-In aria2 Turbo</h3>
+        <p>Optional multi-connection aria2 daemon preserves origin/referrer xattrs and shows live speed and download duration without leaving stale partial files.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="install">
+    <h2>Install</h2>
+    <div class="tabs">
+      <button class="tab active" onclick="showTab(this,'cli')">Any Linux (CLI + Waybar)</button>
+      <button class="tab" onclick="showTab(this,'omarchy')">Omarchy Bar Plugin</button>
+    </div>
+    <div id="cli" class="pane active">
+      <pre><button class="copy-btn" onclick="copyCode(this)">Copy</button><code>git clone https://github.com/Auxxed/omarchy-downloads.git
+cd omarchy-downloads
+
+./bin/downloads-cli scan ~/Downloads/setup.sh     # static safety inspection
+./bin/downloads-cli status                        # audit recent ~/Downloads
+./bin/downloads-cli status --waybar               # Waybar JSON {text, tooltip, class}
+./bin/downloads-cli turbo status                  # check aria2 Turbo status</code></pre>
+    </div>
+    <div id="omarchy" class="pane">
+      <pre><button class="copy-btn" onclick="copyCode(this)">Copy</button><code>omarchy plugin add https://github.com/Auxxed/omarchy-downloads --enable</code></pre>
+    </div>
+  </section>
+
+  <footer>
+    <span>Downloads Safety Glance — MIT License · Static check, not an antivirus</span>
+    <span><a href="https://github.com/Auxxed/omarchy-downloads">github.com/Auxxed/omarchy-downloads</a></span>
+  </footer>
+</div>
+<script>
+function showTab(btn, id) {
+  document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+  document.querySelectorAll('.pane').forEach(p => p.classList.remove('active'));
+  btn.classList.add('active');
+  document.getElementById(id).classList.add('active');
+}
+function copyCode(btn) {
+  const txt = btn.nextElementSibling.textContent;
+  navigator.clipboard.writeText(txt).then(() => {
+    btn.textContent = 'Copied!';
+    setTimeout(() => btn.textContent = 'Copy', 1500);
+  });
+}
+</script>
+</body>
+</html>

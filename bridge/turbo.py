@@ -82,6 +82,8 @@ def clean(value, limit):
 
 
 def as_int(value):
+    if isinstance(value, bool):
+        return 0
     try:
         n = int(value)
     except (TypeError, ValueError):
@@ -444,13 +446,16 @@ def snap(n):
 def next_trial(trials, start):
     """The next connection count to try, or None when there is nothing
     left worth trying. trials maps a count to its measured rate."""
+    if start not in trials:
+        return start
     level = start
     while True:
         above = step_up(level)
         if above is None:
             break
         if above not in trials:
-            if level == start or trials[level] >= trials[step_down(level)] * PAYS:
+            down = step_down(level)
+            if level == start or (down in trials and trials[level] >= trials[down] * PAYS):
                 return above
             break
         if trials[above] < trials[level] * PAYS:

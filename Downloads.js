@@ -50,6 +50,10 @@ var GROUPS = ["folder", "file", "image", "video", "audio", "pdf", "document", "a
               "script", "package", "disk", "torrent", "text"]
 var VERDICTS = ["safe", "look", "danger"]
 var LEVELS = ["danger", "caution", "info"]
+var _GROUP_SET = { folder: 1, file: 1, image: 1, video: 1, audio: 1, pdf: 1, document: 1, archive: 1,
+                   program: 1, script: 1, package: 1, disk: 1, torrent: 1, text: 1 }
+var _VERDICT_SET = { safe: 1, look: 1, danger: 1 }
+var _LEVEL_SET = { danger: 1, caution: 1, info: 1 }
 
 var FILTERS = [
   { value: "all", label: "All" },
@@ -102,6 +106,8 @@ function bytes(n) {
 
 // How long ago: "just now", "12m", "1h 12m", "3d 4h", "45d".
 function age(ms, now) {
+  if (ms === null || ms === undefined || ms === "" || typeof ms === "boolean"
+      || now === null || now === undefined || now === "" || typeof now === "boolean") return ""
   var s = Math.floor((Number(now) - Number(ms)) / 1000)
   if (!isFinite(s)) return ""
   if (s < 60) return "just now"
@@ -117,7 +123,7 @@ function age(ms, now) {
 // ------------------------------------------------------------- the report
 
 function cleanReason(raw, detail) {
-  if (!raw || typeof raw !== "object" || LEVELS.indexOf(raw.level) < 0) return null
+  if (!raw || typeof raw !== "object" || !_LEVEL_SET.hasOwnProperty(raw.level)) return null
   var out = { level: raw.level, text: plain(raw.text, 240) }
   if (out.text === "") return null
   if (detail) {
@@ -155,7 +161,7 @@ function cleanFile(raw, detail) {
     var r = cleanReason(list[i], detail)
     if (r) reasons.push(r)
   }
-  var verdict = VERDICTS.indexOf(raw.verdict) >= 0 ? raw.verdict : "safe"
+  var verdict = _VERDICT_SET.hasOwnProperty(raw.verdict) ? raw.verdict : "safe"
   return {
     name: name,
     path: path,
@@ -168,7 +174,7 @@ function cleanFile(raw, detail) {
     exec: raw.exec === true,
     settled: raw.settled !== false,
     kind: /^[a-z0-9]{1,16}$/.test(String(raw.kind)) ? String(raw.kind) : "unknown",
-    group: GROUPS.indexOf(raw.group) >= 0 ? raw.group : "file",
+    group: _GROUP_SET.hasOwnProperty(raw.group) ? raw.group : "file",
     label: plain(raw.label, 80),
     summary: plain(raw.summary, 240),
     verdict: verdict,

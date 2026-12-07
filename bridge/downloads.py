@@ -26,6 +26,7 @@ bytes, not an antivirus.
 """
 
 import json
+import math
 import os
 import re
 import select
@@ -602,7 +603,37 @@ CODE_ONLY = {"Asks for root (sudo)", "Runs text as code (eval)", "Makes files ru
 RANKS = {"Unpacks programs from inside itself and runs them": 5, "Asks for root (sudo)": 20,
          "Downloads more from the internet": 25, "Sets itself to run again later": 22,
          "Runs text as code (eval)": 40, "Makes files runnable": 45}
-SCRIPT_RES = [(lv, text, re.compile(rx), text in CODE_ONLY) for lv, text, rx in SCRIPT_RULES]
+# Necessary literal substrings per rule so 200 KiB scripts skip non-matching
+# regexes via C fastsearch before running any regex engine.
+_RULE_HINTS = {
+    "Downloads code and runs it straight away": ("curl", "wget", "fetch"),
+    "Decodes hidden code and runs it": ("base64", "b64decode", "zlib.decompress"),
+    "Opens a remote shell to another computer": ("/dev/tcp/", "/dev/udp/", "nc", "bash", "socat", "mkfifo", "pty.spawn"),
+    "Deletes your home folder or the whole system": ("rm",),
+    "Adds an SSH key, so someone else can log in": ("authorized_keys",),
+    "Hooks into every program through /etc/ld.so.preload": ("/etc/ld.so.preload",),
+    "Mines cryptocurrency": ("xmrig", "stratum+", "minerd", "cpuminer", "cryptonight"),
+    "Writes straight onto a disk": ("/dev/",),
+    "Asks for root (sudo)": ("sudo", "pkexec", "doas", "su"),
+    "Runs text as code (eval)": ("eval",),
+    "Makes files runnable": ("chmod",),
+    "Downloads more from the internet": ("curl", "wget", "aria2c", "request"),
+    "Sets itself to run again later": ("crontab", "/etc/cron", "systemctl", "systemd/", "autostart", "/etc/rc.local", "/etc/profile.d"),
+    "Changes your shell's startup files": (".bashrc", ".bash_profile", ".profile", ".zshrc", ".zprofile", ".zshenv", "config.fish"),
+    "Preloads a library into programs (LD_PRELOAD)": ("LD_PRELOAD",),
+    "Decodes base64 data": ("base64", "b64decode(", "atob("),
+    "Makes network connections with netcat": ("nc", "netcat", "socat"),
+    "Changes system files under /etc": ("/etc/",),
+    "Turns off a firewall or security setting": ("ufw", "iptables", "setenforce", "systemctl"),
+    "Covers its tracks (shell history)": ("history", "HISTFILE"),
+    "Talks to a bare IP address": ("://",),
+    "Adds a launcher to the app menu or desktop": ("/applications", ".desktop"),
+    "Marks a launcher as trusted": ("metadata::trusted",),
+    "Stops other programs": ("pkill", "killall"),
+}
+SCRIPT_RES = [(lv, text, re.compile(rx), re.compile(rx, re.M), text in CODE_ONLY,
+               _RULE_HINTS.get(text), text == "Downloads more from the internet")
+              for lv, text, rx in SCRIPT_RULES]
 COVERED_BY = {
     "Downloads more from the internet": ("Downloads code and runs it straight away",),
     "Decodes base64 data": ("Decodes hidden code and runs it",),
@@ -610,6 +641,13 @@ COVERED_BY = {
     "Asks for root (sudo)": ("Downloads code and runs it straight away",),
 }
 HEREDOC_RE = re.compile(r"(?<![<])<<-?\s*[\"']?([A-Za-z_][A-Za-z0-9_]*)[\"']?")
+_CODE_TOK = re.compile(r"['\"\\#$()]")
+_DQ_TOK = re.compile(r"[\"\\$]")
+_TRAV_RE = re.compile(r"(^|[/\\])\.\.([/\\]|$)")
+_WIN_DRV_RE = re.compile(r"^[A-Za-z]:[/\\]")
+_LINK_ESC_RE = re.compile(r"(^|/)\.\.(/|$)")
+_PAD_SPACE_RE = re.compile(r"\s{4,}\.[A-Za-z0-9]{1,8}$")
+_PDF_STREAM_RE = re.compile(rb"stream\r?\n")
 
 
 def code_view(lines):
@@ -618,73 +656,112 @@ def code_view(lines):
     out = []
     stack = [["code", 0]]
     heredoc = None
+    code_search = _CODE_TOK.search
+    dq_search = _DQ_TOK.search
+    heredoc_search = HEREDOC_RE.search
     for raw in lines:
         if heredoc is not None:
             out.append("")
             if raw.strip() == heredoc:
                 heredoc = None
             continue
+        if len(stack) == 1 and code_search(raw) is None:
+            out.append(raw)
+            if "<<" in raw:
+                m = heredoc_search(raw)
+                if m:
+                    heredoc = m.group(1)
+            continue
         buf = []
         i, n = 0, len(raw)
         while i < n:
-            c = raw[i]
             top = stack[-1]
-            if top[0] == "sq":
-                if c == "'":
-                    stack.pop()
-                buf.append(" ")
-                i += 1
+            mode = top[0]
+            if mode == "sq":
+                j = raw.find("'", i)
+                if j < 0:
+                    buf.append(" " * (n - i))
+                    break
+                buf.append(" " * (j - i + 1))
+                stack.pop()
+                i = j + 1
                 continue
-            if c == "\\":
-                buf.append("  " if top[0] == "dq" else raw[i:i + 2])
-                i += 2
-                continue
-            if top[0] == "dq":
-                if c == '"':
+            if mode == "dq":
+                m = dq_search(raw, i)
+                if m is None:
+                    buf.append(" " * (n - i))
+                    break
+                j = m.start()
+                if j > i:
+                    buf.append(" " * (j - i))
+                c = raw[j]
+                if c == "\\":
+                    buf.append("  ")
+                    i = j + 2
+                elif c == '"':
                     stack.pop()
                     buf.append(" ")
-                elif raw.startswith("$(", i):
+                    i = j + 1
+                elif raw.startswith("$(", j):
                     stack.append(["code", 0])
                     buf.append("$(")
-                    i += 2
-                    continue
+                    i = j + 2
                 else:
                     buf.append(" ")
-                i += 1
+                    i = j + 1
                 continue
             # code
-            if c == "'":
+            m = code_search(raw, i)
+            if m is None:
+                buf.append(raw[i:])
+                break
+            j = m.start()
+            if j > i:
+                buf.append(raw[i:j])
+            c = raw[j]
+            if c == "\\":
+                buf.append(raw[j:j + 2])
+                i = j + 2
+            elif c == "'":
                 stack.append(["sq", 0])
                 buf.append(" ")
+                i = j + 1
             elif c == '"':
                 stack.append(["dq", 0])
                 buf.append(" ")
-            elif c == "#" and (i == 0 or raw[i - 1] in " \t;&|(") and len(stack) == 1:
-                break
-            elif raw.startswith("$(", i):
-                stack.append(["code", 0])
-                buf.append("$(")
-                i += 2
-                continue
+                i = j + 1
+            elif c == "#":
+                if (j == 0 or raw[j - 1] in " \t;&|(") and len(stack) == 1:
+                    break
+                buf.append("#")
+                i = j + 1
+            elif c == "$":
+                if raw.startswith("$(", j):
+                    stack.append(["code", 0])
+                    buf.append("$(")
+                    i = j + 2
+                else:
+                    buf.append("$")
+                    i = j + 1
             elif c == "(":
                 top[1] += 1
-                buf.append(c)
-            elif c == ")":
+                buf.append("(")
+                i = j + 1
+            else:  # ")"
                 if top[1] > 0:
                     top[1] -= 1
                 elif len(stack) > 1:
                     stack.pop()
-                buf.append(c)
-            else:
-                buf.append(c)
-            i += 1
+                buf.append(")")
+                i = j + 1
         if len(stack) > 64:
             stack = [["code", 0]]
         code = "".join(buf)
         out.append(code)
-        m = HEREDOC_RE.search(code) if len(stack) == 1 else None
-        if m:
-            heredoc = m.group(1)
+        if len(stack) == 1 and "<<" in code:
+            m = heredoc_search(code)
+            if m:
+                heredoc = m.group(1)
     return out
 URL_RE = re.compile(r"\b(?:https?|ftp)://[^\s\"'<>)\]}]+", re.I)
 SHORTENERS = {"bit.ly", "tinyurl.com", "t.co", "goo.gl", "is.gd", "cutt.ly", "rb.gy", "ow.ly", "shorturl.at", "tiny.cc", "v.gd"}
@@ -712,21 +789,47 @@ def scan_script(rep, head, size, interpreter, as_shell):
     lines = text.split("\n")
     rep.extra["lines"] = len(lines) - (1 if lines and lines[-1] == "" else 0)
     code = code_view(lines) if as_shell else lines
-    for n, raw in enumerate(lines, 1):
-        stripped = raw.lstrip()
-        if stripped.startswith("#") and n > 1:
-            continue
-        hits = [(level, what) for level, what, rx, code_only in SCRIPT_RES
-                if rx.search(code[n - 1] if code_only else raw)]
-        named = set(what for _level, what in hits)
-        for level, what in hits:
-            # A line already rated for the worse thing it does isn't listed
-            # again for the milder part of it.
-            if any(worse in named for worse in COVERED_BY.get(what, ())):
+    code_text = "\n".join(code) if as_shell else text
+    code_low = None
+    active = []
+    for lv, what, rx, rx_m, co, hints, ci_hint in SCRIPT_RES:
+        hay = code_text if co else text
+        if hints is not None:
+            if ci_hint:
+                if code_low is None:
+                    code_low = hay.lower()
+                if not any(h in code_low for h in hints):
+                    continue
+            elif not any(h in hay for h in hints):
                 continue
-            rep.add(level, what, [{"n": n, "text": line_text(raw)}], RANKS.get(what, 50))
-        if len(raw) > 8000:
-            rep.add("caution", "Very long lines that hide what they do", [{"n": n, "text": line_text(raw)}])
+        if rx_m.search(hay):
+            active.append((lv, what, rx, co, hints, ci_hint))
+    check_long = len(text) > 8000
+    if active or check_long:
+        for n, raw in enumerate(lines, 1):
+            if n > 1 and raw.lstrip().startswith("#"):
+                continue
+            if active:
+                cline = code[n - 1]
+                hits = []
+                for level, what, rx, code_only, hints, ci_hint in active:
+                    target = cline if code_only else raw
+                    if hints is not None:
+                        hay_line = target.lower() if ci_hint else target
+                        if not any(h in hay_line for h in hints):
+                            continue
+                    if rx.search(target):
+                        hits.append((level, what))
+                if hits:
+                    named = {what for _level, what in hits}
+                    for level, what in hits:
+                        # A line already rated for the worse thing it does isn't listed
+                        # again for the milder part of it.
+                        if any(worse in named for worse in COVERED_BY.get(what, ())):
+                            continue
+                        rep.add(level, what, [{"n": n, "text": line_text(raw)}], RANKS.get(what, 50))
+            if check_long and len(raw) > 8000:
+                rep.add("caution", "Very long lines that hide what they do", [{"n": n, "text": line_text(raw)}])
 
     # The payload after the text: a self-extracting installer.
     embedded = 0
@@ -747,11 +850,13 @@ def scan_script(rep, head, size, interpreter, as_shell):
         runnable = [r for r in rep.reasons if r["text"] == "Makes files runnable"]
         if runnable:
             rep.add("caution", "Unpacks programs from inside itself and runs them", runnable[0]["lines"][:3], rank=5)
-    hosts = []
-    for m in URL_RE.finditer(text):
-        host = url_host(m.group(0))
-        if host and host not in hosts:
-            hosts.append(host)
+    hosts, seen_hosts = [], set()
+    if "://" in text:
+        for m in URL_RE.finditer(text):
+            host = url_host(m.group(0))
+            if host and host not in seen_hosts:
+                seen_hosts.add(host)
+                hosts.append(host)
     if hosts:
         named = [h + (" (short link)" if h in SHORTENERS else "") for h in hosts[:6]]
         rep.add("info", "Mentions %s: %s%s" % ("1 web address" if len(hosts) == 1 else "%d web addresses" % len(hosts),
@@ -793,16 +898,29 @@ def pe_flavour(head):
 
 
 def entry_flags(rep, names, exec_names, links, total, encrypted, what):
-    bad = [n for n in names if n.startswith("/") or n.startswith("\\") or re.search(r"(^|[/\\])\.\.([/\\]|$)", n)
-           or re.match(r"^[A-Za-z]:[/\\]", n)]
+    bad, dressed, tops, seen_tops = [], [], [], set()
+    trav_search = _TRAV_RE.search
+    drv_match = _WIN_DRV_RE.match
+    for n in names:
+        if len(bad) < 8 and (n.startswith(("/", "\\")) or (".." in n and trav_search(n))
+                             or (len(n) >= 3 and n[1] == ":" and drv_match(n))):
+            bad.append(n)
+        if len(dressed) < 8:
+            base = n.rsplit("/", 1)[-1]
+            if base.count(".") >= 2 and dressed_up(base):
+                dressed.append(n)
+        if len(tops) < 8:
+            top = n.lstrip("./").split("/", 1)[0]
+            if top and top not in seen_tops:
+                seen_tops.add(top)
+                tops.append(top)
     if bad:
         rep.add("danger", "Would write outside the folder it's unpacked into",
-                [{"n": 0, "text": line_text(n)} for n in bad[:8]])
-    dressed = [n for n in names if dressed_up(n.rsplit("/", 1)[-1])]
+                [{"n": 0, "text": line_text(n)} for n in bad])
     if dressed:
         rep.add("danger", "Hides a program behind a document name inside",
-                [{"n": 0, "text": line_text(n)} for n in dressed[:8]])
-    escaping = [(n, t) for n, t in links if t.startswith("/") or re.search(r"(^|/)\.\.(/|$)", t)]
+                [{"n": 0, "text": line_text(n)} for n in dressed])
+    escaping = [(n, t) for n, t in links if t.startswith("/") or (".." in t and _LINK_ESC_RE.search(t))]
     if escaping:
         rep.add("danger", "Has links that point outside the archive",
                 [{"n": 0, "text": line_text(n + " -> " + t)} for n, t in escaping[:8]])
@@ -814,12 +932,7 @@ def entry_flags(rep, names, exec_names, links, total, encrypted, what):
     if encrypted:
         rep.add("caution", "Password-protected, so its contents can't be checked")
     rep.extra["entries"] = len(names)
-    tops = []
-    for n in names:
-        top = n.lstrip("./").split("/", 1)[0]
-        if top and top not in tops:
-            tops.append(top)
-    rep.extra["top"] = [clean(t, 120) for t in tops[:8]]
+    rep.extra["top"] = [clean(t, 120) for t in tops]
     rep.label = "%s · %d %s" % (what, len(names), "entry" if len(names) == 1 else "entries")
     if total:
         rep.extra["unpacked"] = total
@@ -949,11 +1062,11 @@ def check_tar(rep, path, kind):
 # --- documents
 
 PDF_FLAGS = [
-    (rb"/JavaScript|/JS\b", "caution", "Has JavaScript that runs when opened"),
-    (rb"/Launch\b", "caution", "Can ask to launch a program"),
-    (rb"/EmbeddedFile", "info", "Has files attached inside"),
-    (rb"/OpenAction|/AA\b", "info", "Does something as soon as it opens"),
-    (rb"/SubmitForm|/URI\s*\(", "info", "Has links or forms that reach the internet"),
+    (re.compile(rb"/JavaScript|/JS\b"), "caution", "Has JavaScript that runs when opened"),
+    (re.compile(rb"/Launch\b"), "caution", "Can ask to launch a program"),
+    (re.compile(rb"/EmbeddedFile"), "info", "Has files attached inside"),
+    (re.compile(rb"/OpenAction|/AA\b"), "info", "Does something as soon as it opens"),
+    (re.compile(rb"/SubmitForm|/URI\s*\("), "info", "Has links or forms that reach the internet"),
 ]
 
 
@@ -961,7 +1074,7 @@ def check_pdf(rep, head, tail):
     blobs = [head, tail]
     # Names can hide in compressed object streams: inflate a few.
     budget = 16 << 20
-    for m in re.finditer(rb"stream\r?\n", head):
+    for m in _PDF_STREAM_RE.finditer(head):
         if budget <= 0 or len(blobs) > 200:
             break
         start = m.end()
@@ -974,7 +1087,7 @@ def check_pdf(rep, head, tail):
         if out:
             blobs.append(out)
     for rx, level, text in PDF_FLAGS:
-        if any(re.search(rx, b) for b in blobs):
+        if any(rx.search(b) for b in blobs):
             rep.add(level, text)
 
 
@@ -1058,7 +1171,7 @@ def analyze(path, st, origin=None, detail=False):
 
     if BIDI.search(name):
         rep.add("danger", "Its name uses hidden characters to fake the extension")
-    if re.search(r"\s{4,}\.[A-Za-z0-9]{1,8}$", name):
+    if _PAD_SPACE_RE.search(name):
         rep.add("danger", "Its name pads spaces to push the real extension out of view")
     if dressed_up(name):
         rep.add("danger", "Its name hides a program behind “.%s”" % name.lower().split(".")[-2].strip())
@@ -1249,11 +1362,13 @@ class Clock:
     def __init__(self, saved=None):
         saved = saved if isinstance(saved, dict) else {}
         pending, took = saved.get("pending"), saved.get("took")
+        def _fin(x):
+            return not isinstance(x, bool) and isinstance(x, (int, float)) and math.isfinite(x)
         self.pending = {k: float(v) for k, v in (pending or {}).items()
-                        if isinstance(k, str) and isinstance(v, (int, float))} if isinstance(pending, dict) else {}
+                        if isinstance(k, str) and _fin(v)} if isinstance(pending, dict) else {}
         self.took = {k: [float(v[0]), int(v[1])] for k, v in (took or {}).items()
                      if isinstance(k, str) and isinstance(v, list) and len(v) == 2
-                     and all(isinstance(x, (int, float)) for x in v)} if isinstance(took, dict) else {}
+                     and _fin(v[0]) and _fin(v[1])} if isinstance(took, dict) else {}
         self.unknown = set()
         self.first = True
         self.dirty = False

@@ -1,6 +1,6 @@
 # Downloads Safety Glance (for Linux & Omarchy)
 
-**Static byte-level safety inspection for your Downloads folder + optional aria2 Turbo downloads — catch spoofed binaries, curl-pipe-sh scripts, zip-slip archives, PDF JavaScript, and Office macros before anything runs.**
+**Static byte-level safety inspection for your Downloads folder, plus optional aria2 Turbo downloads. It catches spoofed binaries, curl-pipe-sh scripts, zip-slip archives, PDF JavaScript, and Office macros before anything runs.**
 
 Website: **https://auxxed.github.io/omarchy-downloads/**
 

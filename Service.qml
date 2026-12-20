@@ -54,6 +54,7 @@ Item {
   signal arrived(var rows)
   signal finished(bool ok, string what, string message)
   signal checked(string path, var result)
+  signal openVerified(bool ok, string action, string path, string error, bool changed, bool blocked)
 
   readonly property int maxLine: 4 * 1024 * 1024
 
@@ -282,6 +283,66 @@ Item {
     var f = listed(path)
     if (!f) return false
     return start("trash", ["/usr/bin/gio", "trash", "--", f.path], f.path)
+  }
+
+  // Re-verify identity and re-classify a file through the bridge right before
+  // opening it, so a replacement can never open under a stale verdict.
+  property bool openBusy: false
+  property string openBuf: ""
+  property var openRequest: null
+
+  function requestOpen(f) {
+    if (!f || typeof f.path !== "string" || openProc.running) return false
+    var cur = listed(f.path)
+    if (!cur || !D.validStamp(f.stamp) || cur.stamp !== f.stamp) return false
+    var how = D.openAction(cur)
+    if (how !== "open" && how !== "folder" && how !== "text") return false
+    openBusy = true
+    openBuf = ""
+    openRequest = { path: cur.path, stamp: cur.stamp, action: how }
+    openProc.command = bridge(["verify", cur.path, cur.stamp, how])
+    openProc.running = true
+    return true
+  }
+
+  Process {
+    id: openProc
+    stdout: SplitParser {
+      splitMarker: ""
+      onRead: function(chunk) {
+        if (!root) return
+        if (root.openBuf.length + chunk.length <= 65536) root.openBuf += chunk
+        else openProc.signal(15)
+      }
+    }
+    onExited: function(exitCode) {
+      if (!root) return
+      var req = root.openRequest
+      var res = D.cleanOpenVerify(root.parse(root.openBuf))
+      root.openBuf = ""
+      root.openRequest = null
+      root.openBusy = false
+      if (root.stopping || !req) return
+      var cur = root.listed(req.path)
+      var sameListing = !!cur && cur.stamp === req.stamp
+      var confirmed = exitCode === 0 && res.ok && sameListing
+        && res.path === req.path && res.stamp === req.stamp && res.action === req.action
+      if (!confirmed) {
+        root.rescan()
+        var changed = res.changed || !sameListing
+        var err = !sameListing && res.ok ? "Not opened: the file changed since it was listed" : res.error
+        root.openVerified(false, "", req.path, err, changed, res.blocked)
+        return
+      }
+      root.openVerified(true, res.action, res.path, "", false, false)
+    }
+  }
+
+  Timer {
+    id: openDeadline
+    interval: 15000
+    running: openProc.running
+    onTriggered: if (openProc && openProc.running) openProc.signal(15)
   }
 
   Process {
@@ -568,6 +629,7 @@ Item {
     respawn.stop()
     clockTimer.stop()
     checkDeadline.stop()
+    openDeadline.stop()
     actionDeadline.stop()
     noticeTimer.stop()
     turboRespawn.stop()
@@ -575,6 +637,7 @@ Item {
     if (watcher.running) watcher.signal(15)
     if (turboWatcher.running) turboWatcher.signal(15)
     if (checkProc.running) checkProc.signal(15)
+    if (openProc.running) openProc.signal(15)
     if (secretProc.running) secretProc.signal(15)
     if (copyProc.running) copyProc.signal(15)
   }

@@ -171,24 +171,26 @@ Panel {
     if (service && !service.cachedCheck(f.path, 30000)) service.requestCheck(f.path)
   }
 
-  // Open the way that cannot run it: scripts as text in less (no LESSOPEN
+  // Open only after the bridge re-verifies file identity and re-classifies
+  // fresh from the open descriptor: scripts as text in less (no LESSOPEN
   // preprocessor), programs not at all.
+  property string pendingOpenPath: ""
+
   function openFile(f) {
     if (!f) return
     var how = D.openAction(f)
-    if (how === "open") {
-      Quickshell.execDetached(["/usr/bin/xdg-open", f.path])
-      close()
-    } else if (how === "folder") {
-      Quickshell.execDetached(["/usr/bin/xdg-open", f.path])
-      close()
-    } else if (how === "text") {
-      Quickshell.execDetached(["/usr/bin/omarchy-launch-tui", "/usr/bin/less", "-L", "--", f.path])
-      close()
-    } else {
-      if (expandedPath !== f.path) expand(f)
-      say(f.verdict === "danger" ? "Not opened: it looks dangerous" : "Not opened: it would run as a program")
+    if (how === "open" || how === "folder" || how === "text") {
+      if (!service) return
+      pendingOpenPath = f.path
+      if (!service.requestOpen(f)) {
+        pendingOpenPath = ""
+        say(service.openBusy ? "Still verifying the last file" : "Not opened: the file changed since it was listed")
+        service.rescan()
+      }
+      return
     }
+    if (expandedPath !== f.path) expand(f)
+    say(f.verdict === "danger" ? "Not opened: it looks dangerous" : "Not opened: it would run as a program")
   }
 
   function revealFile(f) {
@@ -352,10 +354,12 @@ Panel {
       cursorIndex = -1
       trashArmed = ""
       turboArmed = ""
+      pendingOpenPath = ""
       if (panelFlick) panelFlick.contentY = 0
       Qt.callLater(function() { if (root && root.opened && keyCatcher) keyCatcher.forceActiveFocus() })
     } else {
       dragging = false
+      pendingOpenPath = ""
     }
   }
   Component.onCompleted: {
@@ -390,6 +394,26 @@ Panel {
     function onFinished(ok, what, message) {
       if (root.opened) root.say(message)
       if (ok && root.expandedPath !== "" && !root.service.listed(root.expandedPath)) root.expandedPath = ""
+    }
+    function onOpenVerified(ok, action, verifiedPath, error, changed, blocked) {
+      if (root.pendingOpenPath === "" || root.pendingOpenPath !== verifiedPath) return
+      root.pendingOpenPath = ""
+      if (!ok) {
+        if ((changed || blocked) && root.opened) {
+          root.expandedPath = verifiedPath
+          if (root.service) root.service.requestCheck(verifiedPath)
+        }
+        if (root.opened) root.say(error || "Not opened: file could not be verified")
+        return
+      }
+      if (!root.opened) return
+      if (action === "open" || action === "folder") {
+        Quickshell.execDetached(["/usr/bin/xdg-open", verifiedPath])
+        root.close()
+      } else if (action === "text") {
+        Quickshell.execDetached(["/usr/bin/omarchy-launch-tui", "/usr/bin/less", "-L", "--", verifiedPath])
+        root.close()
+      }
     }
   }
 

@@ -19,18 +19,23 @@
         Move one entry of the download folder into the folder DEST. Never
         replaces anything already there.
 
+    downloads.py [--dir D] verify PATH STAMP ACTION
+        Verify an entry directly inside the download folder still matches
+        STAMP without following symlinks, re-classify it fresh from the open
+        descriptor, and confirm ACTION ("open", "folder", or "text") is safe.
+
 The safety check is static and read-only: it reads at most the first 2 MiB
 and the last 64 KiB of a file, lists archives without unpacking them, and
 never runs, opens or imports anything it looks at. It is a quick look at the
 bytes, not an antivirus.
 """
 
+import errno
 import json
 import math
 import os
 import re
 import select
-import shutil
 import stat
 import sys
 import tarfile
@@ -64,6 +69,12 @@ PARTIAL_RE = re.compile(r"\.(crdownload|part|partial|download|opdownload|!qb|tmp
 CONTROLS = re.compile("[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
 BIDI = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 MS_RE = re.compile(r"[0-9]{1,15}")
+STAMP_RE = re.compile(r"[0-9]{1,24}:[0-9]{1,24}:[0-9]{1,24}:[0-9]{1,24}:[0-9]{1,24}:[0-9]{1,12}")
+OPEN_RUNNABLE_KINDS = frozenset(("elf", "appimage", "pe", "macho", "lnk", "jar", "desktop", "deb", "rpm", "apk", "ole"))
+OPEN_RUNNABLE_EXT = re.compile(
+    r"\.(exe|msi|bat|cmd|com|scr|ps1|vbs|vbe|wsf|hta|lnk|jar|appimage|run|bin|desktop|sh|bash|zsh|py|pl|rb|deb|rpm|apk|flatpakref)$",
+    re.I,
+)
 # Suffixes a browser or aria2 puts beside (or on) the name it will finish as.
 PAIRED = (".part", ".crdownload", ".download", ".aria2")
 # Firefox names the part file first.XXXXXXXX.rest.part, so
@@ -237,25 +248,32 @@ def display_path(path):
     return "~" + path[len(h):] if path == h or path.startswith(h + "/") else path
 
 
+def read_span_fd(fd, size):
+    """The head of an open regular file (up to HEAD_CAP) and, for a larger
+    file, its tail."""
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        return b"", b""
+    os.lseek(fd, 0, os.SEEK_SET)
+    head = os.read(fd, HEAD_CAP)
+    while len(head) < min(size, HEAD_CAP):
+        more = os.read(fd, HEAD_CAP - len(head))
+        if not more:
+            break
+        head += more
+    tail = b""
+    if size > HEAD_CAP:
+        os.lseek(fd, max(HEAD_CAP, size - TAIL_CAP), os.SEEK_SET)
+        tail = os.read(fd, TAIL_CAP)
+    return head, tail
+
+
 def read_span(path, size):
     """The head of the file (up to HEAD_CAP) and, for a larger file, its
     tail. Opened without following a symlink at the last component."""
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     fd = os.open(path, flags)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return b"", b""
-        head = os.read(fd, HEAD_CAP)
-        while len(head) < min(size, HEAD_CAP):
-            more = os.read(fd, HEAD_CAP - len(head))
-            if not more:
-                break
-            head += more
-        tail = b""
-        if size > HEAD_CAP:
-            os.lseek(fd, max(HEAD_CAP, size - TAIL_CAP), os.SEEK_SET)
-            tail = os.read(fd, TAIL_CAP)
-        return head, tail
+        return read_span_fd(fd, size)
     finally:
         os.close(fd)
 
@@ -294,17 +312,20 @@ def url_display(url):
     return clean(url, 300)
 
 
-def xattr(path, name):
+def xattr(path, name, fd=None):
     try:
-        raw = os.getxattr(path, name, follow_symlinks=False)
+        if fd is not None:
+            raw = os.getxattr(fd, name)
+        else:
+            raw = os.getxattr(path, name, follow_symlinks=False)
     except (OSError, AttributeError):
         return ""
     return raw[:4096].decode("utf-8", "replace").strip("\0 \n")
 
 
-def origin_of(path):
-    url = xattr(path, "user.xdg.origin.url")
-    ref = xattr(path, "user.xdg.referrer.url")
+def origin_of(path, fd=None):
+    url = xattr(path, "user.xdg.origin.url", fd=fd)
+    ref = xattr(path, "user.xdg.referrer.url", fd=fd)
     out = {}
     if url:
         out["url"] = url_display(url)
@@ -949,9 +970,25 @@ def dressed_up(name):
     return len(parts) >= 3 and parts[-1] in RUNNABLE_EXT and parts[-2].strip() in DRESS_EXT
 
 
-def check_zip(rep, path, size):
+def _open_dup_reader(fd):
+    dup_fd = os.dup(fd)
     try:
-        with zipfile.ZipFile(path) as zf:
+        os.lseek(dup_fd, 0, os.SEEK_SET)
+        return os.fdopen(dup_fd, "rb")
+    except BaseException:
+        os.close(dup_fd)
+        raise
+
+
+def check_zip(rep, path, size, fd=None):
+    fh = None
+    try:
+        if fd is not None:
+            fh = _open_dup_reader(fd)
+            zf_ctx = zipfile.ZipFile(fh)
+        else:
+            zf_ctx = zipfile.ZipFile(path)
+        with zf_ctx as zf:
             infos = zf.infolist()[:ZIP_MEMBERS]
             names = [i.filename for i in infos]
             exec_names, links, total, encrypted = [], [], 0, False
@@ -993,6 +1030,9 @@ def check_zip(rep, path, size):
                 rep.add("caution", "Unpacks to %s from %s" % (human(total), human(size)))
     except (zipfile.BadZipFile, OSError, ValueError, EOFError, NotImplementedError):
         rep.add("info", "The archive could not be read")
+    finally:
+        if fh is not None:
+            fh.close()
 
 
 def remote_template(zf, lower, names):
@@ -1024,10 +1064,11 @@ class Capped:
         return data
 
 
-def check_tar(rep, path, kind):
+def check_tar(rep, path, kind, fd=None):
     names, exec_names, links, total, cut = [], [], [], 0, False
     try:
-        with open(path, "rb") as fh:
+        fh_ctx = _open_dup_reader(fd) if fd is not None else open(path, "rb")
+        with fh_ctx as fh:
             capped = Capped(fh, TAR_CAP)
             with tarfile.open(fileobj=capped, mode="r|*") as tf:
                 for m in tf:
@@ -1161,7 +1202,7 @@ def check_dir(rep, path):
 # --- the whole check
 
 
-def analyze(path, st, origin=None, detail=False):
+def analyze(path, st, origin=None, detail=False, fd=None):
     """The safety verdict for one entry. Never runs or opens it beyond
     reading bytes."""
     rep = Report()
@@ -1194,7 +1235,7 @@ def analyze(path, st, origin=None, detail=False):
         return rep.result(detail)
 
     try:
-        head, tail = read_span(path, st.st_size)
+        head, tail = read_span_fd(fd, st.st_size) if fd is not None else read_span(path, st.st_size)
     except OSError:
         rep.add("info", "Could not be read")
         return rep.result(detail)
@@ -1261,9 +1302,9 @@ def analyze(path, st, origin=None, detail=False):
     elif kind == "lnk":
         rep.add("caution", "Windows shortcut, a common way to hide a command")
     elif kind == "zip":
-        check_zip(rep, path, st.st_size)
+        check_zip(rep, path, st.st_size, fd=fd)
     elif kind in ("tar", "gzip", "xz", "bzip2", "zstd"):
-        if not check_tar(rep, path, kind) and kind != "tar":
+        if not check_tar(rep, path, kind, fd=fd) and kind != "tar":
             rep.label = KIND_LABEL.get(kind)
     elif kind in ("7z", "rar"):
         rep.add("info", "Contents not listed: no %s reader here" % ("7-Zip" if kind == "7z" else "RAR"))
@@ -1349,6 +1390,42 @@ def running_names(names, torrents):
 
 def entry_id(st):
     return "%d:%d" % (st.st_ino, st.st_dev)
+
+
+def file_stamp(st):
+    """Strong on-disk identity of an entry: device, inode, size, mtime, ctime,
+    and mode. Changes on replacement, edit, chmod, or xattr update."""
+    return "%d:%d:%d:%d:%d:%d" % (
+        st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_mode
+    )
+
+
+def open_action_of(name, st, result):
+    """Server-side mirror of Downloads.js openAction(): never returns 'open'
+    for symlinks, special files, danger verdicts, scripts, programs, packages,
+    runnable extensions, or files with the executable bit set."""
+    if stat.S_ISLNK(st.st_mode):
+        return "sheet"
+    if stat.S_ISDIR(st.st_mode):
+        return "folder"
+    if not stat.S_ISREG(st.st_mode):
+        return "sheet"
+    verdict = result.get("verdict", "safe")
+    kind = result.get("kind", "unknown")
+    group = result.get("group", "file")
+    if verdict == "danger":
+        return "sheet"
+    if group == "script" or kind in ("script", "desktop"):
+        return "text"
+    if group in ("program", "package") or (kind in OPEN_RUNNABLE_KINDS and kind != "ole"):
+        return "sheet"
+    if OPEN_RUNNABLE_EXT.search(name):
+        return "text" if kind == "text" else "sheet"
+    if st.st_mode & 0o111:
+        return "sheet"
+    if kind == "ole" and name.lower().endswith(".msi"):
+        return "sheet"
+    return "open"
 
 
 class Clock:
@@ -1508,6 +1585,7 @@ def scan(folder, old_days, cache, torrents, keys=None, clock=None):
             "settled": now - st.st_mtime > SETTLE_S,
             "arrived": int(max(st.st_mtime_ns, st.st_ctime_ns) // 1000000),
             "id": entry_id(st),
+            "stamp": file_stamp(st),
             "origin": origin,
         }
         took = clock.took_of(st) if clock is not None else None
@@ -1721,10 +1799,281 @@ def cmd_check(setting, _old_days, args):
         "name": clean_name(os.path.basename(real)),
         "size": st.st_size if not stat.S_ISDIR(st.st_mode) else 0,
         "mtime": int(st.st_mtime_ns // 1000000),
+        "id": entry_id(st),
+        "stamp": file_stamp(st),
         "origin": origin,
         "static": True,
     })
     return result
+
+
+def _copy_fd_data(in_fd, out_fd):
+    while True:
+        chunk = os.read(in_fd, 65536)
+        if not chunk:
+            break
+        view = memoryview(chunk)
+        while view:
+            written = os.write(out_fd, view)
+            if written <= 0:
+                raise OSError(errno.EIO, "Short write")
+            view = view[written:]
+
+
+def _copy_meta_fd(in_fd, out_fd, st):
+    try:
+        os.fchmod(out_fd, stat.S_IMODE(st.st_mode))
+    except OSError:
+        pass
+    for attr in ("user.xdg.origin.url", "user.xdg.referrer.url"):
+        try:
+            val = os.getxattr(in_fd, attr)
+            os.setxattr(out_fd, attr, val)
+        except (OSError, AttributeError):
+            pass
+    try:
+        os.utime(out_fd, ns=(st.st_atime_ns, st.st_mtime_ns))
+    except OSError:
+        pass
+
+
+def _copy_file_excl(src_fd, src_name, dst_fd, dst_name):
+    """Copy a regular file from src_fd/src_name to dst_fd/dst_name without
+    ever overwriting an existing target."""
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    in_fd = os.open(src_name, os.O_RDONLY | nofollow | cloexec, dir_fd=src_fd)
+    try:
+        st = os.fstat(in_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EOPNOTSUPP, "Not a regular file")
+        tmp_name, tmp_fd = None, None
+        for _ in range(16):
+            cand = ".move.%d.%s.tmp" % (os.getpid(), os.urandom(6).hex())
+            try:
+                tmp_fd = os.open(cand, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | cloexec, 0o600, dir_fd=dst_fd)
+                tmp_name = cand
+                break
+            except FileExistsError:
+                continue
+        if tmp_fd is None:
+            raise OSError(errno.EEXIST, "Could not allocate temporary file")
+        try:
+            try:
+                _copy_fd_data(in_fd, tmp_fd)
+                _copy_meta_fd(in_fd, tmp_fd, st)
+            finally:
+                os.close(tmp_fd)
+            try:
+                os.link(tmp_name, dst_name, src_dir_fd=dst_fd, dst_dir_fd=dst_fd, follow_symlinks=False)
+                os.unlink(tmp_name, dir_fd=dst_fd)
+                tmp_name = None
+                return
+            except OSError as link_exc:
+                if link_exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EMLINK):
+                    raise
+            # Destination filesystem does not support hard links: write directly
+            # with O_CREAT|O_EXCL so an existing entry is still never overwritten.
+            os.unlink(tmp_name, dir_fd=dst_fd)
+            tmp_name = None
+            os.lseek(in_fd, 0, os.SEEK_SET)
+            out_fd = os.open(
+                dst_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | cloexec,
+                0o600, dir_fd=dst_fd,
+            )
+            created_direct = True
+            try:
+                _copy_fd_data(in_fd, out_fd)
+                _copy_meta_fd(in_fd, out_fd, st)
+                created_direct = False
+            finally:
+                os.close(out_fd)
+                if created_direct:
+                    try:
+                        os.unlink(dst_name, dir_fd=dst_fd)
+                    except OSError:
+                        pass
+        finally:
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name, dir_fd=dst_fd)
+                except OSError:
+                    pass
+    finally:
+        os.close(in_fd)
+
+
+def _rmtree_fd(parent_fd, name):
+    """Remove directory parent_fd/name recursively without following symlinks."""
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | nofollow | cloexec, dir_fd=parent_fd)
+    try:
+        try:
+            mode = stat.S_IMODE(os.fstat(sub_fd).st_mode)
+            if (mode & 0o700) != 0o700:
+                os.fchmod(sub_fd, mode | 0o700)
+        except OSError:
+            pass
+        for child in os.listdir(sub_fd):
+            st = os.lstat(child, dir_fd=sub_fd)
+            if stat.S_ISDIR(st.st_mode):
+                _rmtree_fd(sub_fd, child)
+            else:
+                os.unlink(child, dir_fd=sub_fd)
+    finally:
+        os.close(sub_fd)
+    os.rmdir(name, dir_fd=parent_fd)
+
+
+def _copy_tree_excl(src_dir_fd, dst_dir_fd):
+    """Copy directory contents from src_dir_fd into a newly created dst_dir_fd
+    without following symlinks or overwriting anything."""
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    for child in os.listdir(src_dir_fd):
+        cst = os.lstat(child, dir_fd=src_dir_fd)
+        if stat.S_ISDIR(cst.st_mode):
+            os.mkdir(child, 0o700, dir_fd=dst_dir_fd)
+            s_sub = os.open(child, os.O_RDONLY | os.O_DIRECTORY | nofollow | cloexec, dir_fd=src_dir_fd)
+            d_sub = os.open(child, os.O_RDONLY | os.O_DIRECTORY | nofollow | cloexec, dir_fd=dst_dir_fd)
+            try:
+                _copy_tree_excl(s_sub, d_sub)
+                try:
+                    os.fchmod(d_sub, stat.S_IMODE(cst.st_mode))
+                except OSError:
+                    pass
+                try:
+                    os.utime(d_sub, ns=(cst.st_atime_ns, cst.st_mtime_ns))
+                except OSError:
+                    pass
+            finally:
+                os.close(s_sub)
+                os.close(d_sub)
+        elif stat.S_ISLNK(cst.st_mode):
+            os.symlink(os.readlink(child, dir_fd=src_dir_fd), child, dir_fd=dst_dir_fd)
+        elif stat.S_ISREG(cst.st_mode):
+            _copy_file_excl(src_dir_fd, child, dst_dir_fd, child)
+        else:
+            raise OSError(errno.EOPNOTSUPP, "Special file cannot be moved across filesystems")
+
+
+def _move_dir_no_replace(src_fd, name, dst_fd, src_st):
+    """Move directory src_fd/name to dst_fd/name atomically without replacing
+    any existing file, symlink, or directory (even an empty one)."""
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    os.mkdir(name, 0o700, dir_fd=dst_fd)
+    src_sub = dst_sub = None
+    try:
+        src_sub = os.open(name, os.O_RDONLY | os.O_DIRECTORY | nofollow | cloexec, dir_fd=src_fd)
+        dst_sub = os.open(name, os.O_RDONLY | os.O_DIRECTORY | nofollow | cloexec, dir_fd=dst_fd)
+        same_fs = os.fstat(src_sub).st_dev == os.fstat(dst_sub).st_dev
+        cross_fs = not same_fs
+        if same_fs:
+            moved = []
+            try:
+                for child in os.listdir(src_sub):
+                    cst = os.lstat(child, dir_fd=src_sub)
+                    if stat.S_ISDIR(cst.st_mode):
+                        os.rename(child, child, src_dir_fd=src_sub, dst_dir_fd=dst_sub)
+                        moved.append((child, True))
+                    else:
+                        os.link(child, child, src_dir_fd=src_sub, dst_dir_fd=dst_sub, follow_symlinks=False)
+                        try:
+                            os.unlink(child, dir_fd=src_sub)
+                        except OSError:
+                            try:
+                                os.unlink(child, dir_fd=dst_sub)
+                            except OSError:
+                                pass
+                            raise
+                        moved.append((child, False))
+            except OSError as exc:
+                for child, is_dir in reversed(moved):
+                    try:
+                        if is_dir:
+                            os.rename(child, child, src_dir_fd=dst_sub, dst_dir_fd=src_sub)
+                        else:
+                            os.link(child, child, src_dir_fd=dst_sub, dst_dir_fd=src_sub, follow_symlinks=False)
+                            os.unlink(child, dir_fd=dst_sub)
+                    except OSError:
+                        pass
+                if exc.errno == errno.EXDEV:
+                    cross_fs = True
+                else:
+                    raise
+        if cross_fs:
+            _copy_tree_excl(src_sub, dst_sub)
+        try:
+            os.fchmod(dst_sub, stat.S_IMODE(src_st.st_mode))
+        except OSError:
+            pass
+        try:
+            os.utime(dst_sub, ns=(src_st.st_atime_ns, src_st.st_mtime_ns))
+        except OSError:
+            pass
+    except BaseException:
+        if src_sub is not None:
+            os.close(src_sub)
+            src_sub = None
+        if dst_sub is not None:
+            os.close(dst_sub)
+            dst_sub = None
+        try:
+            _rmtree_fd(dst_fd, name)
+        except OSError:
+            pass
+        raise
+    else:
+        os.close(src_sub)
+        os.close(dst_sub)
+        if cross_fs:
+            _rmtree_fd(src_fd, name)
+        else:
+            os.rmdir(name, dir_fd=src_fd)
+
+
+def move_no_replace(folder, name, dest):
+    """Move folder/name into dest/name without ever overwriting an existing
+    destination entry (neither same-filesystem nor cross-filesystem)."""
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    src_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | cloexec)
+    dst_fd = None
+    try:
+        dst_fd = os.open(dest, os.O_RDONLY | os.O_DIRECTORY | cloexec)
+        src_dir_st, dst_dir_st = os.fstat(src_fd), os.fstat(dst_fd)
+        if (src_dir_st.st_dev, src_dir_st.st_ino) == (dst_dir_st.st_dev, dst_dir_st.st_ino):
+            raise OSError(errno.EINVAL, "It is already there")
+        st = os.lstat(name, dir_fd=src_fd)
+        if stat.S_ISDIR(st.st_mode):
+            _move_dir_no_replace(src_fd, name, dst_fd, st)
+            return
+        try:
+            os.link(name, name, src_dir_fd=src_fd, dst_dir_fd=dst_fd, follow_symlinks=False)
+        except OSError as exc:
+            if exc.errno not in (errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EMLINK):
+                raise
+            if stat.S_ISLNK(st.st_mode):
+                os.symlink(os.readlink(name, dir_fd=src_fd), name, dir_fd=dst_fd)
+            elif stat.S_ISREG(st.st_mode):
+                _copy_file_excl(src_fd, name, dst_fd, name)
+            else:
+                raise
+            os.unlink(name, dir_fd=src_fd)
+            return
+        try:
+            os.unlink(name, dir_fd=src_fd)
+        except OSError:
+            try:
+                os.unlink(name, dir_fd=dst_fd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(src_fd)
+        if dst_fd is not None:
+            os.close(dst_fd)
 
 
 def cmd_move(setting, _old_days, args):
@@ -1746,22 +2095,90 @@ def cmd_move(setting, _old_days, args):
         return {"ok": False, "error": "%s is not a folder" % display_path(dest)}
     if dest == folder or inside(dest, real):
         return {"ok": False, "error": "It is already there"}
-    target = os.path.join(dest, os.path.basename(real))
-    if os.path.lexists(target):
-        return {"ok": False, "error": "%s already has a %s" % (display_path(dest), clean_name(os.path.basename(real)))}
+    name = os.path.basename(real)
+    target = os.path.join(dest, name)
     try:
-        os.rename(real, target)
+        move_no_replace(folder, name, dest)
+    except FileExistsError:
+        return {"ok": False, "error": "%s already has a %s" % (display_path(dest), clean_name(name))}
     except OSError as exc:
-        if exc.errno != 18:  # EXDEV: another filesystem, so copy then remove
-            return {"ok": False, "error": clean(exc.strerror or "Could not move it", 200)}
-        try:
-            shutil.move(real, target)
-        except (OSError, shutil.Error) as exc2:
-            return {"ok": False, "error": clean(str(exc2), 200)}
+        return {"ok": False, "error": clean(exc.strerror or "Could not move it", 200)}
     return {"ok": True, "path": target, "message": "Moved to " + display_path(dest)}
 
 
-COMMANDS = {"watch": cmd_watch, "check": cmd_check, "move": cmd_move}
+def cmd_verify(setting, _old_days, args):
+    if len(args) != 3:
+        return {"ok": False, "error": "verify takes path, stamp, and action"}
+    raw_path, expected_stamp, expected_action = args
+    if expected_action not in ("open", "folder", "text"):
+        return {"ok": False, "blocked": True, "error": "Unsupported open action"}
+    if not isinstance(expected_stamp, str) or not STAMP_RE.fullmatch(expected_stamp):
+        return {"ok": False, "changed": True, "error": "Missing file identity; check it again"}
+    folder = resolve_dir(setting)
+    if folder is None:
+        return {"ok": False, "error": "No download folder"}
+    if not isinstance(raw_path, str) or not raw_path.startswith("/") or not valid_text(raw_path):
+        return {"ok": False, "error": "Give an absolute path"}
+    parent, name = os.path.split(raw_path)
+    if not name or name in (".", "..") or "/" in name or os.path.realpath(parent) != folder:
+        return {"ok": False, "error": "Only entries directly in %s can be opened" % display_path(folder)}
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    dir_fd = fd = None
+    try:
+        dir_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | cloexec)
+        try:
+            lst = os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return {"ok": False, "changed": True, "error": "No such file"}
+        if stat.S_ISLNK(lst.st_mode):
+            return {"ok": False, "blocked": True, "action": "sheet", "error": "Not opened: it is a link"}
+        if stat.S_ISDIR(lst.st_mode):
+            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | nofollow | cloexec, dir_fd=dir_fd)
+        elif stat.S_ISREG(lst.st_mode):
+            fd = os.open(name, os.O_RDONLY | nofollow | nonblock | cloexec, dir_fd=dir_fd)
+        else:
+            return {"ok": False, "blocked": True, "action": "sheet", "error": "Not opened: it is a special file"}
+        st = os.fstat(fd)
+        actual_stamp = file_stamp(st)
+        if actual_stamp != expected_stamp:
+            return {"ok": False, "changed": True, "stamp": actual_stamp,
+                    "error": "Not opened: the file changed since it was listed"}
+        real = os.path.join(folder, name)
+        origin = origin_of(real, fd=fd)
+        t = qbt_torrents(folder).get(name)
+        if t:
+            origin["torrent"] = t["title"]
+        result = analyze(real, st, origin, detail=False, fd=fd if stat.S_ISREG(st.st_mode) else None)
+        st_after = os.fstat(fd)
+        lst_after = os.lstat(name, dir_fd=dir_fd)
+        if (file_stamp(st_after) != expected_stamp
+                or file_stamp(lst_after) != expected_stamp
+                or (lst_after.st_dev, lst_after.st_ino) != (st_after.st_dev, st_after.st_ino)):
+            return {"ok": False, "changed": True, "stamp": file_stamp(lst_after),
+                    "error": "Not opened: the file changed since it was listed"}
+        how = open_action_of(name, st_after, result)
+        verdict = result.get("verdict", "safe")
+        if how == "sheet":
+            msg = "Not opened: it looks dangerous" if verdict == "danger" else "Not opened: it would run as a program"
+            return {"ok": False, "blocked": True, "action": "sheet", "verdict": verdict, "error": msg}
+        if how != expected_action:
+            return {"ok": False, "changed": True, "action": how, "verdict": verdict,
+                    "error": "Not opened: the file changed since it was listed"}
+        return {"ok": True, "action": how, "path": real, "stamp": expected_stamp, "verdict": verdict}
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return {"ok": False, "blocked": True, "action": "sheet", "error": "Not opened: it is a link"}
+        return {"ok": False, "error": clean(exc.strerror or "Could not verify the file", 200)}
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if dir_fd is not None:
+            os.close(dir_fd)
+
+
+COMMANDS = {"watch": cmd_watch, "check": cmd_check, "move": cmd_move, "verify": cmd_verify}
 
 
 def main(argv):

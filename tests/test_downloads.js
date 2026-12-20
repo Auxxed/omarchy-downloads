@@ -237,10 +237,34 @@ test("nothing runnable is opened with xdg-open", () => {
   assert.strictEqual(D.openAction(file({ name: "script.sh", kind: "text", group: "text" })), "text")
   // The executable bit alone keeps it closed.
   assert.strictEqual(D.openAction(file({ exec: true })), "sheet")
+  // Symlinks are never opened directly.
+  assert.strictEqual(D.openAction(file({ isLink: true, exec: false })), "sheet")
+  assert.strictEqual(D.openAction(file({ kind: "link", exec: false })), "sheet")
   // Danger is never opened, whatever it is.
   assert.strictEqual(D.openAction(file({ verdict: "danger" })), "sheet")
   assert.strictEqual(D.openAction(file({ name: "report.docx", kind: "office", group: "document" })), "open")
   assert.strictEqual(D.openLabel(file({ name: "x.sh", kind: "script", group: "script" })), "View as text")
+})
+
+test("file identity stamps and bridge open verification are validated", () => {
+  const goodStamp = "2049:12345:1024:1700000000000000000:1700000000000000000:33188"
+  assert.strictEqual(D.validStamp(goodStamp), true)
+  assert.strictEqual(D.validStamp("bad"), false)
+  assert.strictEqual(D.validStamp("1:2:3"), false)
+  const cleaned = D.cleanFile({ name: "a.jpg", path: "/d/a.jpg", stamp: goodStamp })
+  assert.strictEqual(cleaned.stamp, goodStamp)
+  assert.strictEqual(D.cleanFile({ name: "a.jpg", path: "/d/a.jpg", stamp: "nope" }).stamp, "")
+
+  const ok = D.cleanOpenVerify({ ok: true, action: "open", path: "/d/a.jpg", stamp: goodStamp })
+  assert.deepStrictEqual(ok, { ok: true, action: "open", path: "/d/a.jpg", stamp: goodStamp, changed: false, blocked: false, error: "" })
+  // "sheet" or missing stamp/path can never pass as ok.
+  assert.strictEqual(D.cleanOpenVerify({ ok: true, action: "sheet", path: "/d/a.jpg", stamp: goodStamp }).ok, false)
+  assert.strictEqual(D.cleanOpenVerify({ ok: true, action: "open", path: "/d/a.jpg", stamp: "" }).ok, false)
+  assert.strictEqual(D.cleanOpenVerify({ ok: true, action: "open", path: "relative", stamp: goodStamp }).ok, false)
+  const changed = D.cleanOpenVerify({ ok: false, changed: true, error: "Changed <b>now</b>" })
+  assert.strictEqual(changed.ok, false)
+  assert.strictEqual(changed.changed, true)
+  assert.strictEqual(changed.error, "Changed bnow/b")
 })
 
 test("move targets: the setting first, then the folder for the type", () => {

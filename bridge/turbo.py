@@ -655,6 +655,7 @@ class Watch:
         flags = load_json(flags_path())
         self.addon_seen = flags.get("addonSeen") is True
         self.meta = {}              # gid -> {level, referer, tagged}
+        self.partials = {}          # gid -> snapshot_partial() dict, or False if identity drifted
         self.known = None           # gids seen on the last poll
         self.errors = set()         # gids already reported as failed
         self.notice = ""
@@ -751,11 +752,16 @@ class Watch:
                     and os.path.isfile(r["_path"]):
                 set_origin(r["_path"], r["_uri"], m["referer"])
                 m["tagged"] = True
+            if r["status"] in ("active", "waiting", "paused", "error") and r["_path"] and valid_folder(self.folder):
+                self._track_partial(r["gid"], r["_path"])
         self.known = gids
         self.errors &= gids
         for gid in list(self.meta):
             if gid not in gids:
                 del self.meta[gid]
+        for gid in list(self.partials):
+            if gid not in gids:
+                del self.partials[gid]
 
         if live:
             levels = {g: m["level"] for g, m in self.meta.items()}
@@ -786,6 +792,23 @@ class Watch:
             base["downloads"].append(out)
         return base
 
+    def _track_partial(self, gid, path):
+        snap = snapshot_partial(path, self.folder)
+        if not snap:
+            return
+        prev = self.partials.get(gid)
+        if prev is None:
+            self.partials[gid] = snap
+        elif prev is False:
+            return
+        elif (prev["file_id"] is None and snap["file_id"] is not None
+              and prev["dir_id"] == snap["dir_id"] and prev["name"] == snap["name"]
+              and prev["ctrl_id"] == snap["ctrl_id"]):
+            self.partials[gid] = snap
+        elif prev != snap:
+            # The on-disk identity changed while downloading: never delete on cancel.
+            self.partials[gid] = False
+
     # ------------------------------------------------------------ commands
 
     def command(self, line):
@@ -793,6 +816,7 @@ class Watch:
             folder = line[4:]
             if valid_folder(folder) and folder != self.folder:
                 self.folder, self.synced = folder, None
+                self.partials.clear()
             return
         words = line.split()
         if len(words) != 2 or not GID_RE.fullmatch(words[1]) or self.connect() is None:
@@ -817,20 +841,48 @@ class Watch:
         status = st.get("status") if isinstance(st, dict) else ""
         if status == "complete":
             return "It already finished"
+        if status not in ("active", "waiting", "paused", "error", "removed"):
+            return "Cancelled"
         path = path_of(st) if isinstance(st, dict) else ""
+        snap = snapshot_partial(path, self.folder)
+        tracked = self.partials.get(gid)
+        expected = None
+        if tracked is False:
+            expected = None
+        elif tracked is not None:
+            if (snap is not None
+                    and tracked["dir_id"] == snap["dir_id"]
+                    and tracked["name"] == snap["name"]
+                    and tracked["ctrl_id"] == snap["ctrl_id"]
+                    and (tracked["file_id"] is None or tracked["file_id"] == snap["file_id"])):
+                expected = snap
+        elif status in ("active", "waiting", "paused", "error"):
+            expected = snap
+
         if status in ("active", "waiting", "paused"):
             self.rpc.call("forceRemove", gid)
-            deadline = time.monotonic() + 5
+            confirmed = False
+            deadline = time.monotonic() + CANCEL_WAIT_S
             while time.monotonic() < deadline:
-                now = self.rpc.call("tellStatus", gid, ["status"])
-                if isinstance(now, dict) and now.get("status") == "removed":
+                now = self.rpc.call("tellStatus", gid, ["status", "files"])
+                now_status = now.get("status") if isinstance(now, dict) else ""
+                if now_status == "complete":
+                    return "It already finished"
+                if now_status == "removed":
+                    now_path = path_of(now)
+                    if not now_path or now_path == path:
+                        confirmed = True
                     break
-                time.sleep(0.1)
+                time.sleep(CANCEL_POLL_S)
+            if not confirmed:
+                return "Could not confirm cancellation; file kept"
         try:
             self.rpc.call("removeDownloadResult", gid)
         except RpcError:
-            pass
-        if remove_partial(path, self.folder):
+            return "Could not confirm cancellation; file kept"
+        self.partials.pop(gid, None)
+        self.meta.pop(gid, None)
+        if expected is not None and remove_partial(path, self.folder, expected=expected):
             return "Cancelled, and its unfinished file deleted"
         return "Cancelled"
 
@@ -859,24 +911,87 @@ class Watch:
         return "Started again where it stopped"
 
 
-def remove_partial(path, folder):
-    """Deletes an unfinished aria2 file and its control file, only directly
-    inside the download folder and only while the control file is there."""
-    if not path or not valid_folder(folder):
-        return False
-    real = os.path.realpath(path)
-    if os.path.dirname(real) != os.path.realpath(folder):
-        return False
-    control = real + ".aria2"
+CANCEL_WAIT_S = 5.0
+CANCEL_POLL_S = 0.1
+
+
+def snapshot_partial(path, folder):
+    """Capture the exact on-disk identity of an unfinished aria2 file and its
+    .aria2 control file, directly inside folder without following symlinks."""
+    if not path or not valid_folder(folder) or not os.path.isabs(path):
+        return None
+    folder_real = os.path.realpath(folder)
+    parent, name = os.path.split(path)
+    if not name or name in (".", "..") or "/" in name:
+        return None
+    if os.path.realpath(parent) != folder_real:
+        return None
+    control = name + ".aria2"
+    dir_fd = None
     try:
-        if not stat.S_ISREG(os.lstat(control).st_mode):
+        dir_fd = os.open(folder_real, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+        dir_st = os.fstat(dir_fd)
+        ctrl_st = os.lstat(control, dir_fd=dir_fd)
+        if not stat.S_ISREG(ctrl_st.st_mode):
+            return None
+        file_id = None
+        try:
+            file_st = os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            file_st = None
+        if file_st is not None:
+            if not stat.S_ISREG(file_st.st_mode):
+                return None
+            file_id = (file_st.st_dev, file_st.st_ino)
+        return {
+            "dir_id": (dir_st.st_dev, dir_st.st_ino),
+            "name": name,
+            "path": path,
+            "file_id": file_id,
+            "ctrl_id": (ctrl_st.st_dev, ctrl_st.st_ino),
+        }
+    except OSError:
+        return None
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
+
+
+def remove_partial(path, folder, expected=None):
+    """Deletes an unfinished aria2 file and its control file, only directly
+    inside the download folder, only while the control file is there, and only
+    when their on-disk identities still match expected."""
+    if not path or not valid_folder(folder) or not isinstance(expected, dict) or not os.path.isabs(path):
+        return False
+    folder_real = os.path.realpath(folder)
+    parent, name = os.path.split(path)
+    if not name or name in (".", "..") or "/" in name or name != expected.get("name"):
+        return False
+    if os.path.realpath(parent) != folder_real:
+        return False
+    control = name + ".aria2"
+    dir_fd = None
+    try:
+        dir_fd = os.open(folder_real, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+        dir_st = os.fstat(dir_fd)
+        if (dir_st.st_dev, dir_st.st_ino) != expected.get("dir_id"):
             return False
-        if stat.S_ISREG(os.lstat(real).st_mode):
-            os.unlink(real)
-        os.unlink(control)
+        ctrl_st = os.lstat(control, dir_fd=dir_fd)
+        if not stat.S_ISREG(ctrl_st.st_mode) or (ctrl_st.st_dev, ctrl_st.st_ino) != expected.get("ctrl_id"):
+            return False
+        want_file = expected.get("file_id")
+        if want_file is not None:
+            file_st = os.lstat(name, dir_fd=dir_fd)
+            if not stat.S_ISREG(file_st.st_mode) or (file_st.st_dev, file_st.st_ino) != want_file:
+                return False
+            os.unlink(name, dir_fd=dir_fd)
+        os.unlink(control, dir_fd=dir_fd)
         return True
     except OSError:
         return False
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
 
 
 def cmd_status(args):

@@ -160,20 +160,24 @@ class Hardening(unittest.TestCase):
         self.assertEqual(sorted(methods), ["check", "close", "open", "status", "toggle", "turbo"])
         # check and turbo only read: they ask the Service and nothing else.
         body = handlers[0][1]
-        for banned in ("moveFile", "trashFile", "execDetached", "openFile", "turboCommand", "turboDo",
+        for banned in ("moveFile", "trashFile", "execDetached", "openFile", "requestOpen", "turboCommand", "turboDo",
                        "setupTurbo", "startTurbo", "copySecret", "cancelTurbo"):
             self.assertNotIn(banned, body, banned)
 
     def test_nothing_runnable_reaches_xdg_open_unchecked(self):
         text = (ROOT / "Panel.qml").read_text()
-        # Every xdg-open of a file sits behind D.openAction() saying "open"
-        # or "folder"; the folder itself and the add-on's fixed page are the
-        # only other targets.
+        # Every xdg-open of a file sits behind bridge identity + fresh
+        # classification verification (onOpenVerified -> verifiedPath); the
+        # folder itself and the add-on's fixed page are the only other targets.
         for match in re.finditer(r'"/usr/bin/xdg-open",\s*([^\]]+)\]', text):
-            self.assertIn(match.group(1).strip(), ("f.path", "dir", "root.scan.dir", "D.ADDON_URL"), match.group(0))
+            self.assertIn(match.group(1).strip(), ("verifiedPath", "dir", "root.scan.dir", "D.ADDON_URL"), match.group(0))
+        open_fn = re.search(r"function openFile\(f\)\s*\{(.*?)\n  \}", text, re.S)
+        self.assertIsNotNone(open_fn)
+        self.assertIn("service.requestOpen(f)", open_fn.group(1))
+        self.assertNotIn("execDetached", open_fn.group(1))
         js = (ROOT / "Downloads.js").read_text()
         self.assertIn('var ADDON_URL = "https://addons.mozilla.org/firefox/addon/aria2-extension/"', js)
-        self.assertIn('"/usr/bin/less", "-L", "--"', text)
+        self.assertIn('"/usr/bin/less", "-L", "--", verifiedPath', text)
 
     def test_manifest(self):
         manifest = json.loads((ROOT / "manifest.json").read_text())

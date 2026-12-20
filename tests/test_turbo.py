@@ -600,6 +600,168 @@ class Watching(Base):
         self.assertTrue(os.path.exists(done))
         self.assertEqual(w.notice, "It already finished")
 
+    def test_cancel_keeps_file_when_removal_is_not_confirmed(self):
+        fake = self.running()
+        part = self.put("stuck.iso", b"partial")
+        control = self.put("stuck.iso.aria2")
+        fake.add(GID, status="active", path=part)
+        orig_handle = fake.handle
+
+        def stuck_handle(method, params):
+            if method == "aria2.forceRemove":
+                # Simulate aria2 not transitioning to removed in time
+                return params[1]
+            return orig_handle(method, params)
+
+        fake.handle = stuck_handle
+        orig_wait, orig_poll = tb.CANCEL_WAIT_S, tb.CANCEL_POLL_S
+        tb.CANCEL_WAIT_S, tb.CANCEL_POLL_S = 0.05, 0.01
+        try:
+            w = tb.Watch()
+            w.command("dir " + self.dir)
+            w.command("cancel " + GID)
+        finally:
+            tb.CANCEL_WAIT_S, tb.CANCEL_POLL_S = orig_wait, orig_poll
+        self.assertTrue(os.path.exists(part))
+        self.assertTrue(os.path.exists(control))
+        self.assertEqual(w.notice, "Could not confirm cancellation; file kept")
+
+    def test_cancel_keeps_file_when_download_finishes_during_cancel(self):
+        fake = self.running()
+        part = self.put("raced.iso", b"complete-data")
+        control = self.put("raced.iso.aria2")
+        fake.add(GID, status="active", path=part)
+        orig_handle = fake.handle
+
+        def finish_on_remove(method, params):
+            if method == "aria2.forceRemove":
+                fake.downloads[params[1]]["status"] = "complete"
+                return params[1]
+            return orig_handle(method, params)
+
+        fake.handle = finish_on_remove
+        w = tb.Watch()
+        w.command("dir " + self.dir)
+        w.command("cancel " + GID)
+        self.assertTrue(os.path.exists(part))
+        self.assertTrue(os.path.exists(control))
+        self.assertEqual(w.notice, "It already finished")
+
+    def test_cancel_keeps_file_when_remove_result_fails(self):
+        fake = self.running()
+        part = self.put("busy.iso", b"partial")
+        control = self.put("busy.iso.aria2")
+        fake.add(GID, status="active", path=part)
+        orig_handle = fake.handle
+
+        def fail_remove_result(method, params):
+            if method == "aria2.removeDownloadResult":
+                raise Fault("Could not remove download result")
+            return orig_handle(method, params)
+
+        fake.handle = fail_remove_result
+        w = tb.Watch()
+        w.command("dir " + self.dir)
+        w.command("cancel " + GID)
+        self.assertTrue(os.path.exists(part))
+        self.assertTrue(os.path.exists(control))
+        self.assertEqual(w.notice, "Could not confirm cancellation; file kept")
+
+    def test_cancel_keeps_replacement_file_with_different_inode(self):
+        # Case 1: replaced between poll() and cancel()
+        fake = self.running()
+        part = self.put("swap1.iso", b"unfinished")
+        control = self.put("swap1.iso.aria2")
+        fake.add(GID, status="active", path=part)
+        w = tb.Watch()
+        w.command("dir " + self.dir)
+        w.poll()
+        # Replace swap1.iso with a brand new file (different inode)
+        tmp_rep = self.put("swap1.iso.new", b"important-replacement")
+        os.replace(tmp_rep, part)
+        w.command("cancel " + GID)
+        self.assertTrue(os.path.exists(part))
+        self.assertEqual(pathlib.Path(part).read_bytes(), b"important-replacement")
+        self.assertTrue(os.path.exists(control))
+        self.assertEqual(w.notice, "Cancelled")
+
+        # Case 2: replaced mid-cancel during forceRemove
+        part2 = self.put("swap2.iso", b"unfinished")
+        control2 = self.put("swap2.iso.aria2")
+        fake.add(GID2, status="active", path=part2)
+        orig_handle = fake.handle
+
+        def swap_during_remove(method, params):
+            res = orig_handle(method, params)
+            if method == "aria2.forceRemove":
+                rep2 = self.put("swap2.iso.new", b"completed-replacement")
+                os.replace(rep2, part2)
+            return res
+
+        fake.handle = swap_during_remove
+        w.command("cancel " + GID2)
+        self.assertTrue(os.path.exists(part2))
+        self.assertEqual(pathlib.Path(part2).read_bytes(), b"completed-replacement")
+        self.assertTrue(os.path.exists(control2))
+        self.assertEqual(w.notice, "Cancelled")
+
+    def test_cancel_keeps_file_when_control_file_inode_changes(self):
+        fake = self.running()
+        part = self.put("ctrl.iso", b"data")
+        control = self.put("ctrl.iso.aria2", b"v1")
+        fake.add(GID, status="active", path=part)
+        orig_handle = fake.handle
+
+        def swap_control(method, params):
+            res = orig_handle(method, params)
+            if method == "aria2.forceRemove":
+                rep = self.put("ctrl.iso.aria2.new", b"v2")
+                os.replace(rep, control)
+            return res
+
+        fake.handle = swap_control
+        w = tb.Watch()
+        w.command("dir " + self.dir)
+        w.command("cancel " + GID)
+        self.assertTrue(os.path.exists(part))
+        self.assertTrue(os.path.exists(control))
+        self.assertEqual(w.notice, "Cancelled")
+
+    def test_cancel_never_follows_symlink_inside_folder(self):
+        fake = self.running()
+        victim = self.put("victim.iso", b"precious")
+        link = os.path.join(self.dir, "link.iso")
+        os.symlink(victim, link)
+        self.put("link.iso.aria2", b"x")
+        fake.add(GID, status="active", path=link)
+        w = tb.Watch()
+        w.command("dir " + self.dir)
+        w.command("cancel " + GID)
+        self.assertTrue(os.path.exists(victim))
+        self.assertEqual(pathlib.Path(victim).read_bytes(), b"precious")
+        self.assertTrue(os.path.lexists(link))
+
+    def test_cancel_does_not_delete_file_created_after_snapshot(self):
+        fake = self.running()
+        target = os.path.join(self.dir, "late.iso")
+        control = self.put("late.iso.aria2", b"x")
+        fake.add(GID, status="active", path=target)
+        orig_handle = fake.handle
+
+        def create_late_file(method, params):
+            res = orig_handle(method, params)
+            if method == "aria2.forceRemove":
+                pathlib.Path(target).write_bytes(b"brand-new-file")
+            return res
+
+        fake.handle = create_late_file
+        w = tb.Watch()
+        w.command("dir " + self.dir)
+        w.command("cancel " + GID)
+        self.assertTrue(os.path.exists(target))
+        self.assertEqual(pathlib.Path(target).read_bytes(), b"brand-new-file")
+        self.assertFalse(os.path.exists(control))
+
     def test_retry_starts_again_with_the_same_headers(self):
         fake = self.running()
         fake.add(GID, status="error", error="Connection reset",

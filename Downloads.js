@@ -150,6 +150,13 @@ function cleanOrigin(raw) {
   }
 }
 
+var STAMP_RE = /^[0-9]{1,24}:[0-9]{1,24}:[0-9]{1,24}:[0-9]{1,24}:[0-9]{1,24}:[0-9]{1,12}$/
+var _OPEN_ACTIONS = { open: 1, folder: 1, text: 1, sheet: 1 }
+
+function validStamp(value) {
+  return typeof value === "string" && STAMP_RE.test(value)
+}
+
 function cleanFile(raw, detail) {
   if (!raw || typeof raw !== "object") return null
   var name = plain(raw.name, 300)
@@ -166,6 +173,7 @@ function cleanFile(raw, detail) {
     name: name,
     path: path,
     id: typeof raw.id === "string" && /^[0-9]{1,24}:[0-9]{1,24}$/.test(raw.id) ? raw.id : path,
+    stamp: validStamp(raw.stamp) ? raw.stamp : "",
     size: whole(raw.size),
     mtime: whole(raw.mtime, 1e14),
     arrived: whole(raw.arrived, 1e14),
@@ -236,6 +244,26 @@ function cleanCheck(msg) {
   f.ok = true
   f.lines = whole(msg.lines, 1e9)
   return f
+}
+
+// A verification answer from `downloads.py verify` right before opening.
+function cleanOpenVerify(msg) {
+  if (!msg || typeof msg !== "object") {
+    return { ok: false, action: "", path: "", stamp: "", changed: false, blocked: false, error: "Could not verify the file before opening" }
+  }
+  var action = typeof msg.action === "string" && _OPEN_ACTIONS.hasOwnProperty(msg.action) ? msg.action : ""
+  var path = typeof msg.path === "string" && msg.path.charAt(0) === "/" && !/[\n\r\u0000]/.test(msg.path) && msg.path.length <= 4096 ? msg.path : ""
+  var stamp = validStamp(msg.stamp) ? msg.stamp : ""
+  var ok = msg.ok === true && (action === "open" || action === "folder" || action === "text") && path !== "" && stamp !== ""
+  return {
+    ok: ok,
+    action: action,
+    path: path,
+    stamp: stamp,
+    changed: msg.changed === true,
+    blocked: msg.blocked === true,
+    error: ok ? "" : (plain(msg.error, 200) || "Could not verify the file before opening")
+  }
 }
 
 // ---------------------------------------------------------------- the list
@@ -392,6 +420,7 @@ var RUNNABLE_EXT = /\.(exe|msi|bat|cmd|com|scr|ps1|vbs|vbe|wsf|hta|lnk|jar|appim
 
 function openAction(f) {
   if (!f) return "none"
+  if (f.isLink || f.kind === "link") return "sheet"
   if (f.isDir) return "folder"
   if (f.verdict === "danger") return "sheet"
   if (f.group === "script" || f.kind === "script" || f.kind === "desktop") return "text"

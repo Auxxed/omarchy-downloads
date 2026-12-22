@@ -312,7 +312,14 @@ Panel {
     })
   }
 
-  onRowsChanged: if (cursorIndex >= rows.length) cursorIndex = rows.length - 1
+  // The file under the cursor, so it can be found again when the list moves.
+  property string cursorPath: ""
+  function noteCursor() { cursorPath = cursorIndex >= 0 && cursorIndex < rows.length ? rows[cursorIndex].path : "" }
+  onCursorIndexChanged: noteCursor()
+  onRowsChanged: {
+    cursorIndex = D.keepCursor(rows, cursorPath, cursorIndex)
+    noteCursor()
+  }
 
   // A native drag is under way: the panel lets the rest of the screen take
   // the drop (see the mask on the panel below).

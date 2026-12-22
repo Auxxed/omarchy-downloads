@@ -307,6 +307,15 @@ function newCount(files, seenAt) {
   return n
 }
 
+// Where the cursor goes when the list changes under it: it stays on the same
+// file, so a key press never lands on a neighbour because something arrived.
+// A file that left the list hands its place to the next one.
+function keepCursor(rows, path, index) {
+  if (index < 0) return -1
+  for (var i = 0; i < rows.length; i++) if (rows[i].path === path) return i
+  return Math.min(index, rows.length - 1)
+}
+
 // What the bar counts: new since you last looked, and no older than a day.
 // A count that stays lit for weeks stops meaning anything.
 function freshCount(files, seenAt, now) {

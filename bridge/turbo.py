@@ -68,6 +68,7 @@ TUNE_MIN_BYTES = 256 << 20
 TUNE_MIN_LEFT_S = 60    # not worth a trial with less than this to go
 HOSTS_MAX = 300
 LIST_MAX = 40
+STOPPED_MAX = 100       # aria2's own max-download-result
 REPLY_CAP = 4 << 20
 GID_RE = re.compile(r"[0-9a-f]{16}")
 SECRET_RE = re.compile(r"[A-Za-z0-9_-]{24,128}")
@@ -719,8 +720,10 @@ class Watch:
         try:
             if live:
                 self.sync_globals()
+            # Stopped ones from the newest (-1): aria2 keeps finished downloads
+            # too, and counting from the oldest would hide a fresh failure.
             active, waiting, stopped, stat_, version = rpc.multi([
-                ("tellActive", [KEYS]), ("tellWaiting", [0, LIST_MAX, KEYS]), ("tellStopped", [0, LIST_MAX, KEYS]),
+                ("tellActive", [KEYS]), ("tellWaiting", [0, LIST_MAX, KEYS]), ("tellStopped", [-1, STOPPED_MAX, KEYS]),
                 ("getGlobalStat", []), ("getVersion", [])])
             for part in (active, waiting, stopped):
                 if isinstance(part, RpcError):
@@ -887,11 +890,14 @@ class Watch:
         return "Cancelled"
 
     def retry(self, gid):
-        st = self.rpc.call("tellStatus", gid, ["status"])
+        st = self.rpc.call("tellStatus", gid, ["status", "files"])
         if not isinstance(st, dict) or st.get("status") != "error":
             return "Only a failed download can be retried"
+        # Its links come with its files: aria2's getUris refuses a stopped one.
+        files = st.get("files")
+        first = files[0] if isinstance(files, list) and files and isinstance(files[0], dict) else {}
         uris = []
-        for u in self.rpc.call("getUris", gid) or []:
+        for u in first.get("uris") or []:
             uri = u.get("uri") if isinstance(u, dict) else None
             if isinstance(uri, str) and uri.lower().startswith(("http://", "https://", "ftp://")) and uri not in uris:
                 uris.append(uri)
@@ -906,6 +912,11 @@ class Watch:
         headers = header_list(opts.get("header")) if isinstance(opts, dict) else []
         if headers:
             keep["header"] = headers
+        # Name the unfinished file, so aria2 resumes it rather than picking a
+        # new name (it may have numbered this one when it started).
+        path = path_of(st)
+        if path and os.path.isfile(path + ".aria2"):
+            keep["dir"], keep["out"] = os.path.split(path)
         self.rpc.call("addUri", uris, keep)
         self.rpc.call("removeDownloadResult", gid)
         return "Started again where it stopped"

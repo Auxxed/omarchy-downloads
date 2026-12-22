@@ -513,4 +513,13 @@ test("turbo verbs and add-on steps", () => {
   assert.ok(/^https:\/\/addons\.mozilla\.org\//.test(D.ADDON_URL))
 })
 
+test("the cursor stays on its file when the list moves under it", () => {
+  const rows = (...names) => names.map((n) => ({ path: "/d/" + n }))
+  assert.strictEqual(D.keepCursor(rows("new", "a", "b"), "/d/b", 1), 2)
+  assert.strictEqual(D.keepCursor(rows("a", "c"), "/d/b", 1), 1)
+  assert.strictEqual(D.keepCursor(rows("a"), "/d/b", 1), 0)
+  assert.strictEqual(D.keepCursor([], "/d/b", 1), -1)
+  assert.strictEqual(D.keepCursor(rows("a"), "", -1), -1)
+})
+
 console.log(passed + " tests passed")

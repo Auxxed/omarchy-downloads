@@ -119,7 +119,13 @@ class FakeAria2:
         if method == "tellWaiting":
             return [self.view(d, args[2]) for d in ds.values() if d["status"] in ("waiting", "paused")]
         if method == "tellStopped":
-            return [self.view(d, args[2]) for d in ds.values() if d["status"] in ("error", "complete", "removed")]
+            # As aria2 does it: oldest first from offset, or with a negative
+            # offset counted from the end and newest first.
+            stopped = [d for d in ds.values() if d["status"] in ("error", "complete", "removed")]
+            offset, num = args[0], args[1]
+            if offset < 0:
+                stopped, offset = stopped[::-1], -offset - 1
+            return [self.view(d, args[2]) for d in stopped[offset:offset + num]]
         if method == "getGlobalStat":
             return {"downloadSpeed": str(sum(int(d["downloadSpeed"]) for d in ds.values())), "numActive": "1"}
         if method == "getVersion":
@@ -151,6 +157,9 @@ class FakeAria2:
             del ds[args[0]]
             return "OK"
         if method == "getUris":
+            # aria2 keeps no URI list for a download that has stopped.
+            if ds[args[0]]["status"] in ("error", "complete", "removed"):
+                raise Fault("No URI data is available for GID#%s" % args[0])
             return ds[args[0]]["files"][0]["uris"]
         if method == "addUri":
             self.added += 1
@@ -774,6 +783,32 @@ class Watching(Base):
         self.assertEqual(args[0], [SECRET_URL])
         self.assertEqual(args[1]["header"], ["Referer: https://site.example/page", "Cookie: sid=abc;"])
         self.assertEqual(args[1]["out"], "game.rar")
+
+    def test_a_failure_after_many_finished_downloads_is_still_seen(self):
+        fake = self.running()
+        w = tb.Watch()
+        w.folder = self.dir
+        for i in range(60):
+            fake.add("%016x" % (i + 1), status="complete")
+        w.poll()
+        fake.add(GID, status="error", error="Not Found")
+        shot = w.poll()
+        self.assertEqual([d["gid"] for d in shot["downloads"]], [GID])
+        self.assertEqual([e["message"] for e in shot["events"]], ["Not Found"])
+
+    def test_retry_resumes_into_the_same_unfinished_file(self):
+        fake = self.running()
+        w = tb.Watch()
+        w.folder = self.dir
+        path = os.path.join(self.dir, "game.1.rar")
+        for p in (path, path + ".aria2"):
+            with open(p, "wb") as fh:
+                fh.write(b"x")
+        fake.add(GID, status="error", path=path)
+        w.command("retry " + GID)
+        new = [d for g, d in fake.downloads.items() if g != GID]
+        self.assertEqual(new[0]["options"]["out"], "game.1.rar")
+        self.assertEqual(new[0]["options"]["dir"], self.dir)
 
     def test_retry_refuses_a_running_one(self):
         fake = self.running()

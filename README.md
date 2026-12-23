@@ -52,22 +52,29 @@ In shell scripts, the command rules (`sudo`, `eval`, `chmod`, …) look only at 
 
 ## Turbo
 
-Some sites send one connection at a fixed pace no matter how fast your line is. Turbo hands big Firefox downloads to [aria2](https://aria2.github.io/), which pulls one file over several connections at once, and tunes how many per site:
+Some sites send one connection at a fixed pace no matter how fast your line is. Turbo hands big Firefox and Chrome downloads to [aria2](https://aria2.github.io/), which pulls one file over several connections at once, and tunes how many per site:
 
 - A download of 256 MB or more starts at the count this site settled on last time, or 8.
 - Every 15 seconds it measures, then tries one step more (2, 4, 8, 12, 16). It keeps climbing only while a step is at least 15 % faster. If the first step up does not pay, it also tries one step down.
 - It settles on the fewest connections within 10 % of the best rate, and remembers that for the site.
 - It only measures while a download runs alone, so two downloads never skew each other.
 
-The bar shows Turbo's total speed while something runs; the panel's TURBO section shows each download with its progress, time left, connections and what the tuner tried. Pause, resume, retry (same link and cookies, carrying on from what it has) and cancel (deletes the unfinished file; press twice) are on each row. A download that fails always notifies, even with finish notifications off, because the add-on already took it away from Firefox.
+The bar shows Turbo's total speed while something runs; the panel's TURBO section shows each download with its progress, time left, connections and what the tuner tried. Pause, resume, retry (same link and cookies, carrying on from what it has) and cancel (deletes the unfinished file; press twice) are on each row. A download that fails always notifies, even with finish notifications off, because the add-on already took it away from the browser.
 
 **Setting it up**
 
 1. `sudo pacman -S aria2`
 2. In the panel, **Set up Turbo**. It writes aria2's config with a random secret and starts `auxxed-turbo.service` (a systemd user unit) listening on 127.0.0.1 only.
-3. In Firefox, install [Aria2 Integration](https://addons.mozilla.org/firefox/addon/aria2-extension/) by baptistecdr. Add a server: host `127.0.0.1`, port `6800`, path `/jsonrpc`, and the secret (**Copy secret** in the panel). Turn on *Capture downloads*, pick that server under it, add `torrent` to *Exclude File Types* so torrents stay with qBittorrent, and let it access all websites when it asks (that is how the download's cookies reach aria2). The add-on only offers a minimum file size in Chrome, so in Firefox every download goes through aria2; small ones simply finish there. Ctrl+Shift+D in Firefox turns capture on and off, and right-clicking a link offers *Downloads with Aria2*.
+3. Install Aria2 Integration by baptistecdr, for [Firefox](https://addons.mozilla.org/firefox/addon/aria2-extension/) or [Chrome](https://chromewebstore.google.com/detail/hnenidncmoeebipinjdfniagjnfjbapi). Add a server: host `127.0.0.1`, port `6800`, path `/jsonrpc`, and the secret (**Copy secret** in the panel). Turn on *Capture downloads*, pick that server under it, add `torrent` to *Exclude File Types* so torrents stay with qBittorrent, and let it access all websites when it asks (that is how the download's cookies reach aria2). The add-on only offers a minimum file size in Chrome, so in Firefox every download goes through aria2; small ones simply finish there. Ctrl+Shift+D in the browser turns capture on and off, and right-clicking a link offers *Downloads with Aria2*.
+4. Chrome only: aria2 calls itself Firefox unless told otherwise, and some sites refuse a download whose cookies came from another browser. In that server's *RPC Parameters*, add this line (**Copy Chrome's User-Agent** in the panel):
 
-The add-on cancels Firefox's copy before handing a download over, so keep aria2 running while capture is on; the panel turns red and offers **Start aria2** if it is not. aria2 sends Firefox's own User-Agent (read from the installed Firefox), finished files carry the same `user.xdg.origin.url` and `user.xdg.referrer.url` tags Firefox leaves, and an unfinished aria2 file (the one with `NAME.aria2` beside it) counts as downloading, never as a file to check.
+   ```
+   user-agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36
+   ```
+
+   You never need to update the version in it. Turbo reads the version Chrome or Chromium last ran as and corrects each new download within a couple of seconds, carrying on from what it has. If a site already refused it under the old version, Turbo starts it again once.
+
+The add-on cancels the browser's copy before handing a download over, so keep aria2 running while capture is on; the panel turns red and offers **Start aria2** if it is not. By default aria2 sends Firefox's own User-Agent (read from the installed Firefox), finished files carry the same `user.xdg.origin.url` and `user.xdg.referrer.url` tags Firefox leaves, and an unfinished aria2 file (the one with `NAME.aria2` beside it) counts as downloading, never as a file to check.
 
 ## Why it beats the originals
 

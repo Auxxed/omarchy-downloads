@@ -109,7 +109,7 @@ Panel {
   readonly property var turboRows: turboOn ? turbo.downloads : []
   readonly property var turboCard: D.turboCard(turbo)
   readonly property bool turboBusy: service ? service.turboBusy === true : false
-  // The Firefox steps stay open until the add-on has sent something, unless
+  // The browser steps stay open until the add-on has sent something, unless
   // you fold them yourself.
   property var turboHelpChoice: null
   readonly property bool turboHelpOpen: turboHelpChoice === null ? !turbo.addonSeen : turboHelpChoice === true
@@ -271,6 +271,15 @@ Panel {
     Quickshell.execDetached(["/usr/bin/xdg-open", D.ADDON_URL])
   }
 
+  function openChromeAddon() {
+    Quickshell.execDetached(["/usr/bin/xdg-open", D.CHROME_ADDON_URL])
+  }
+
+  function copyChromeUa() {
+    Quickshell.execDetached(["/usr/bin/wl-copy", "--", D.CHROME_UA_LINE])
+    say("Copied Chrome's User-Agent")
+  }
+
   function setFilter(value) {
     var f = D.cleanFilter(value)
     if (f !== filter) persist({ filter: f })
@@ -393,7 +402,7 @@ Panel {
       if (!root.leader || !root.notifyDone || !rows || rows.length === 0) return
       root.sendNotice(D.arrivalNotice(rows))
     }
-    // The add-on already took it from Firefox: a failure is said even with
+    // The add-on already took it from the browser: a failure is said even with
     // finish notifications off.
     function onTurboFailed(e) {
       if (root.leader) root.sendNotice(D.turboNotice(e))
@@ -836,7 +845,7 @@ Panel {
               }
             }
 
-            // Connecting Firefox, once.
+            // Connecting Firefox or Chrome, once.
             Column {
               visible: root.turboStage === "ready" && root.turboHelpOpen
               width: parent.width
@@ -846,7 +855,7 @@ Panel {
                 textFormat: Text.PlainText
                 width: parent.width
                 wrapMode: Text.WordWrap
-                text: "Connect Firefox once. After that, Firefox hands its downloads to aria2, and the big ones get tuned."
+                text: "Connect Firefox or Chrome once. After that, the browser hands its downloads to aria2, and the big ones get tuned."
                 color: root.fg
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.bodySmall
@@ -872,16 +881,28 @@ Panel {
                 spacing: Style.space(6)
 
                 ActionButton {
-                  text: "Get the add-on"
+                  text: "Firefox add-on"
                   iconText: D.GLYPH.addon
                   tooltipText: "Open Aria2 Integration on Firefox Add-ons"
                   onClicked: root.openAddon()
+                }
+                ActionButton {
+                  text: "Chrome add-on"
+                  iconText: D.GLYPH.addon
+                  tooltipText: "Open Aria2 Integration on the Chrome Web Store"
+                  onClicked: root.openChromeAddon()
                 }
                 ActionButton {
                   text: "Copy secret"
                   iconText: D.GLYPH.key
                   tooltipText: "Copy aria2's secret for the add-on's server settings"
                   onClicked: if (root.service) root.service.copySecret()
+                }
+                ActionButton {
+                  text: "Copy Chrome's User-Agent"
+                  iconText: D.GLYPH.key
+                  tooltipText: "Copy it for the RPC Parameters in Chrome's add-on settings"
+                  onClicked: root.copyChromeUa()
                 }
               }
             }

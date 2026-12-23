@@ -522,7 +522,7 @@ Item {
       turboBridge(["setup", "--dir", scan.dir]),
       ["/usr/bin/systemctl", "--user", "daemon-reload"],
       ["/usr/bin/systemctl", "--user", "enable", "--now", D.TURBO_UNIT]
-    ], "Turbo is on. Connect Firefox next.")
+    ], "Turbo is on. Connect your browser next.")
   }
 
   function startTurbo() {

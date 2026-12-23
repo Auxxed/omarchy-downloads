@@ -56,6 +56,11 @@ sys.dont_write_bytecode = True
 
 ARIA2C = "/usr/bin/aria2c"
 FIREFOX_INI = "/usr/lib/firefox/application.ini"
+# The version each one last ran as, written by the browser as it starts.
+CHROME_VERSIONS = ("google-chrome/Last Version", "chromium/Last Version")
+CHROME_UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/%s.0.0.0 Safari/537.36"
+CHROME_UA_RE = re.compile(re.escape(CHROME_UA).replace("%s", "([0-9]{2,4})"))
+REFUSED = ("22", "24")  # aria2's codes for a refusing answer and a failed login
 UNIT = "auxxed-turbo.service"
 PORT = 6800
 LEVELS = (2, 4, 8, 12, 16)  # aria2 allows at most 16 per server
@@ -203,6 +208,25 @@ def firefox_ua():
     except OSError:
         pass
     return "Mozilla/5.0 (X11; Linux x86_64; rv:%s.0) Gecko/20100101 Firefox/%s.0" % (major, major)
+
+
+def current_chrome_ua(ua):
+    """The User-Agent a Chrome download should carry instead of ua, or "" to
+    leave it alone. In Chrome it is typed into the add-on's server settings
+    once, so its version falls behind as Chrome updates."""
+    m = CHROME_UA_RE.fullmatch(ua) if isinstance(ua, str) else None
+    if not m:
+        return ""
+    majors = []
+    for name in CHROME_VERSIONS:
+        try:
+            with open(os.path.join(xdg("XDG_CONFIG_HOME", ".config"), name), encoding="utf-8", errors="replace") as fh:
+                v = re.fullmatch(r"([0-9]{2,4})(?:\.[0-9]+){3}", fh.read(64).strip())
+        except OSError:
+            continue
+        if v:
+            majors.append(v.group(1))
+    return CHROME_UA % majors[0] if majors and m.group(1) not in majors else ""
 
 
 def valid_folder(folder):
@@ -416,6 +440,7 @@ def row_of(item):
         "error": clean(item.get("errorMessage") or "", 200) if status == "error" else "",
         "_path": path,
         "_uri": uri,
+        "_code": str(item.get("errorCode") or ""),
     }
 
 
@@ -693,9 +718,34 @@ class Watch:
                 level = min(as_int(opts.get("split")) or START, as_int(opts.get("max-connection-per-server")) or START)
                 self.meta[gid] = {"level": level, "referer": referer_of(opts), "tagged": False}
 
+    def freshen(self, rows):
+        """New downloads from Chrome get its current version in their
+        User-Agent. A running one carries on from what it has; one already
+        refused under the old version is started again. That happens once: the
+        new one carries the current version. Returns the rows still there."""
+        kept = []
+        for r in rows:
+            kept.append(r)
+            refused = r["status"] == "error" and r["_code"] in REFUSED
+            if r["gid"] in self.known or not r["http"] or not (refused or r["status"] in ("active", "waiting", "paused")):
+                continue
+            try:
+                opts = self.rpc.call("getOption", r["gid"])
+                ua = current_chrome_ua(opts.get("user-agent") if isinstance(opts, dict) else None)
+                if not ua:
+                    continue
+                if not refused:
+                    self.rpc.call("changeOption", r["gid"], {"user-agent": ua})
+                elif self.retry(r["gid"], ua) == RETRIED:
+                    kept.pop()
+            except RpcError:
+                pass    # it finished or failed meanwhile: the next look shows how
+        return kept
+
     def poll(self, live=True):
-        """One look. live also syncs aria2's defaults, tags files with where
-        they came from and runs the tuner; status only looks."""
+        """One look. live also syncs aria2's defaults, keeps Chrome's version
+        current, tags files with where they came from and runs the tuner;
+        status only looks."""
         installed = os.access(ARIA2C, os.X_OK)
         rpc = self.connect()
         base = {
@@ -731,6 +781,8 @@ class Watch:
             items = [i for part in (active, waiting, stopped) if isinstance(part, list) for i in part]
             rows = [row_of(i) for i in items if isinstance(i, dict)]
             rows = [r for r in rows if r["gid"]]
+            if live and self.known is not None:
+                rows = self.freshen(rows)
             self.options([r["gid"] for r in rows if r["status"] in ("active", "waiting", "paused")])
         except RpcError as exc:
             base["error"] = str(exc)
@@ -889,7 +941,7 @@ class Watch:
             return "Cancelled, and its unfinished file deleted"
         return "Cancelled"
 
-    def retry(self, gid):
+    def retry(self, gid, ua=""):
         st = self.rpc.call("tellStatus", gid, ["status", "files"])
         if not isinstance(st, dict) or st.get("status") != "error":
             return "Only a failed download can be retried"
@@ -909,6 +961,9 @@ class Watch:
             value = opts.get(key) if isinstance(opts, dict) else None
             if isinstance(value, str) and value:
                 keep[key] = value
+        ua = ua or current_chrome_ua(keep.get("user-agent"))
+        if ua:
+            keep["user-agent"] = ua
         headers = header_list(opts.get("header")) if isinstance(opts, dict) else []
         if headers:
             keep["header"] = headers
@@ -919,9 +974,10 @@ class Watch:
             keep["dir"], keep["out"] = os.path.split(path)
         self.rpc.call("addUri", uris, keep)
         self.rpc.call("removeDownloadResult", gid)
-        return "Started again where it stopped"
+        return RETRIED
 
 
+RETRIED = "Started again where it stopped"
 CANCEL_WAIT_S = 5.0
 CANCEL_POLL_S = 0.1
 

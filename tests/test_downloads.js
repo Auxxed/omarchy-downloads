@@ -511,6 +511,8 @@ test("turbo verbs and add-on steps", () => {
   // Firefox's add-on has no minimum file size, so no step may ask for one.
   assert.ok(D.addonSteps(0).join(" ").indexOf("minimum") < 0)
   assert.ok(/^https:\/\/addons\.mozilla\.org\//.test(D.ADDON_URL))
+  assert.ok(/^https:\/\/chromewebstore\.google\.com\//.test(D.CHROME_ADDON_URL))
+  assert.ok(/^user-agent: Mozilla\/5\.0 .* Chrome\/\d+\.0\.0\.0 Safari\/537\.36$/.test(D.CHROME_UA_LINE))
 })
 
 test("the cursor stays on its file when the list moves under it", () => {

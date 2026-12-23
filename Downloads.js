@@ -606,9 +606,13 @@ function statusJson(scan, now, seenAt) {
 // ------------------------------------------------------------------ turbo
 //
 // Big downloads over many connections, through aria2 (bridge/turbo.py
-// watch). The Firefox add-on hands them over; the bridge tunes them.
+// watch). The browser add-on hands them over; the bridge tunes them.
 
 var ADDON_URL = "https://addons.mozilla.org/firefox/addon/aria2-extension/"
+var CHROME_ADDON_URL = "https://chromewebstore.google.com/detail/hnenidncmoeebipinjdfniagjnfjbapi"
+// Chrome's add-on settings need this once: aria2 calls itself Firefox
+// otherwise. The bridge brings the version up to date on every download.
+var CHROME_UA_LINE = "user-agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
 var INSTALL_COMMAND = "sudo pacman -S aria2"
 var TURBO_UNIT = "auxxed-turbo.service"
 var TURBO_STATUSES = ["active", "waiting", "paused", "error"]
@@ -825,27 +829,29 @@ function turboCard(t) {
   if (stage === "stopped") return {
     title: "aria2 is not running",
     body: (t.error && t.error !== "aria2 is not running" ? t.error + ". " : "")
-      + "While it is down, the Firefox add-on cancels the downloads it cannot hand over. "
+      + "While it is down, the browser add-on cancels the downloads it cannot hand over. "
       + "Start it, or turn off Capture downloads in the add-on."
   }
   return null
 }
 
-// How to connect Firefox, one step per line.
+// How to connect Firefox or Chrome, one step per line.
 function addonSteps(port) {
   return [
-    "Install Aria2 Integration, by baptistecdr, from Firefox Add-ons.",
+    "Install Aria2 Integration, by baptistecdr, in Firefox or Chrome.",
     "In its settings add a server: host 127.0.0.1, port " + (whole(port, 65535) || 6800)
       + ", path /jsonrpc, and paste the secret.",
+    "Chrome only: copy Chrome's User-Agent below and paste it into that server's RPC Parameters. "
+      + "Turbo keeps its version current from then on.",
     "Turn on Capture downloads, pick that server under it, and add torrent to Exclude File Types "
-      + "so torrents stay with qBittorrent. Firefox's version has no size limit, so every download comes here.",
+      + "so torrents stay with qBittorrent. Every download comes here, small ones too.",
     "Let it access your data for all websites when it asks: that is how the download's cookies reach aria2.",
-    "Ctrl+Shift+D in Firefox turns capture on and off; right-clicking a link offers Downloads with Aria2."
+    "Ctrl+Shift+D in the browser turns capture on and off; right-clicking a link offers Downloads with Aria2."
   ]
 }
 
 // The notification for a Turbo download that stopped. The add-on already
-// took it from Firefox, so it would be lost without a word.
+// took it from the browser, so it would be lost without a word.
 function turboNotice(e) {
   if (!e) return null
   return {

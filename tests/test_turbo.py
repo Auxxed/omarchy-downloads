@@ -525,6 +525,65 @@ class Watching(Base):
         self.assertEqual(w.poll()["events"], [])
         self.assertTrue(json.loads(pathlib.Path(tb.flags_path()).read_text())["addonSeen"])
 
+    def chrome(self, version, browser="google-chrome"):
+        folder = os.path.join(self.env["XDG_CONFIG_HOME"], browser)
+        os.makedirs(folder, exist_ok=True)
+        pathlib.Path(folder, "Last Version").write_text(version)
+
+    def test_a_new_chrome_download_gets_the_current_version(self):
+        self.chrome("160.0.8200.10")
+        fake = self.running()
+        old = {"user-agent": tb.CHROME_UA % 159}
+        fake.add(GID2, options=old)
+        w = tb.Watch()
+        w.poll()
+        fake.add(GID, options=old)
+        w.poll()
+        self.assertEqual(fake.downloads[GID]["options"]["user-agent"], tb.CHROME_UA % 160)
+        # One that was running before the watcher started is not disturbed.
+        self.assertEqual(fake.downloads[GID2]["options"]["user-agent"], tb.CHROME_UA % 159)
+        changes = [c for c in fake.calls if c[0] == "changeOption"]
+        w.poll()
+        self.assertEqual([c for c in fake.calls if c[0] == "changeOption"], changes)
+
+    def test_a_chrome_download_refused_under_the_old_version_is_started_again_once(self):
+        self.chrome("160.0.8200.10")
+        fake = self.running()
+        w = tb.Watch()
+        w.poll()
+        fake.add(GID, status="error", error="status=403", options={"user-agent": tb.CHROME_UA % 159, "header": "Cookie: a=b;"})
+        shot = w.poll()
+        self.assertEqual((shot["events"], shot["downloads"]), ([], []))
+        self.assertEqual(fake.added, 1)
+        (gid, again), = fake.downloads.items()
+        self.assertEqual(again["options"]["user-agent"], tb.CHROME_UA % 160)
+        self.assertEqual(again["options"]["header"], "Cookie: a=b;")
+        again.update(status="error", errorCode="22", errorMessage="status=403")
+        shot = w.poll()
+        self.assertEqual([e["message"] for e in shot["events"]], ["status=403"])
+        w.poll()
+        self.assertEqual(fake.added, 1)
+
+    def test_other_failures_are_not_started_again(self):
+        self.chrome("160.0.8200.10")
+        fake = self.running()
+        w = tb.Watch()
+        w.poll()
+        fake.add(GID, status="error", error="disk full", options={"user-agent": tb.CHROME_UA % 159})["errorCode"] = "9"
+        self.assertEqual([e["message"] for e in w.poll()["events"]], ["disk full"])
+        self.assertEqual(fake.added, 0)
+
+    def test_only_a_stale_chrome_version_is_replaced(self):
+        self.assertEqual(tb.current_chrome_ua(tb.CHROME_UA % 159), "")     # no Chrome here
+        self.chrome("not a version")
+        self.assertEqual(tb.current_chrome_ua(tb.CHROME_UA % 159), "")
+        self.chrome("158.0.1.2", "chromium")
+        self.assertEqual(tb.current_chrome_ua(tb.CHROME_UA % 159), tb.CHROME_UA % 158)
+        self.chrome("160.0.1.2\n")
+        self.assertEqual(tb.current_chrome_ua(tb.CHROME_UA % 159), tb.CHROME_UA % 160)
+        for ua in (tb.CHROME_UA % 160, tb.CHROME_UA % 158, tb.CHROME_UA % 159 + " Edg/159.0.0.0", tb.firefox_ua(), "", None):
+            self.assertEqual(tb.current_chrome_ua(ua), "", ua)
+
     def test_status_only_looks(self):
         fake = self.running()
         fake.add(GID)

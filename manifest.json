@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "auxxed.downloads",
   "name": "Downloads",
-  "version": "1.2.2",
+  "version": "1.3.0",
   "author": "Auxxed",
   "license": "MIT",
-  "description": "Your download folder in the bar with byte-level safety inspection before anything runs: detects mismatched file types, script red flags, archive path tricks, Office macros, and PDF scripts. Open, reveal, copy, move, trash, or drag files out, get completion alerts, and accelerate large Firefox downloads with multi-connection aria2 Turbo.",
+  "description": "Your download folder in the bar with byte-level safety inspection before anything runs: detects mismatched file types, script red flags, archive path tricks, Office macros, and PDF scripts. Open, reveal, copy, move, trash, or drag files out, get completion alerts, and accelerate large Firefox and Chrome downloads with multi-connection aria2 Turbo.",
   "kinds": [
     "service",
     "bar-widget"
